@@ -237,6 +237,90 @@ export default {
 export class PartyDirectory extends DurableObject<Env> {
   private readonly key = "active-party-summaries";
 
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/list" && request.method === "GET") {
+      const summaries = await this.ctx.storage.get<PartySummary[]>(this.key);
+      return json(Array.isArray(summaries) ? summaries : []);
+    }
+    if (url.pathname === "/exists" && request.method === "GET") {
+      const summaries = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
+      return json({ exists: summaries.some((item) => item.code === url.searchParams.get("code")) });
+    }
+    if (url.pathname === "/allow-create" && request.method === "GET") {
+      const ip = url.searchParams.get("ip") || "unknown";
+      const key = "create-rate:" + ip;
+      const now = Date.now();
+      const previous = await this.ctx.storage.get<{ startedAt: number; count: number }>(key);
+      if (!previous || now - previous.startedAt >= 60_000) {
+        await this.ctx.storage.put(key, { startedAt: now, count: 1 });
+        return json({ allowed: true });
+      }
+      if (previous.count >= 2) return json({ allowed: false });
+      await this.ctx.storage.put(key, { startedAt: previous.startedAt, count: previous.count + 1 });
+      return json({ allowed: true });
+    }
+    if (url.pathname === "/upsert" && request.method === "POST") {
+      let item: PartySummary;
+      try { item = await request.json<PartySummary>(); } catch { return error(400, "invalid_json", "Invalid JSON."); }
+      if (!item || typeof item.code !== "string" || !item.code) return error(422, "invalid_summary", "Invalid party summary.");
+      const items = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
+      await this.ctx.storage.put(this.key, [...items.filter((p) => p.code !== item.code), item]);
+      return json({ ok: true });
+    }
+    if (url.pathname === "/remove" && request.method === "POST") {
+      let body: { code?: string };
+      try { body = await request.json<{ code?: string }>(); } catch { return error(400, "invalid_json", "Invalid JSON."); }
+      const items = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
+      await this.ctx.storage.put(this.key, items.filter((p) => p.code !== body.code));
+      return json({ ok: true });
+    }
+    return error(404, "not_found", "Not found.");
+  }
+}
+
+export class PartyRoom extends DurableObject<Env> {
+  private readonly key = "party-state";
+  private readonly env: Env;
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.env = env;
+  }
+  private async load(): Promise<PartyState | null> {
+    return (await this.ctx.storage.get<PartyState>(this.key)) || null;
+  }
+  private async save(p: PartyState): Promise<void> {
+    p.touchedAtMs = Date.now();
+    await this.ctx.storage.put(this.key, p);
+    await updateDirectory(this.env, "upsert", summary(p));
+  }
+  private memberWire(m: Member) {
+    const { token: _token, deviceId: _deviceId, ...safe } = m;
+    return safe;
+  }
+  private async join(p: PartyState, body: Record<string, unknown>): Promise<{ member: Member; token: string }> {
+    const now = Date.now();
+    const deviceId = String(body.deviceId);
+    let member = p.members.find((m) => m.deviceId === deviceId);
+    if (member) {
+      member.userId = String(body.userId);
+      member.displayName = String(body.displayName);
+      member.avatarUrl = typeof body.avatarUrl === "string" ? body.avatarUrl : undefined;
+      member.lastSeenMs = now;
+      member.token = randomHex(24);
+    } else {
+      if (p.members.length >= p.maxMembers) throw new Error("party_full");
+      member = {
+        memberId: randomHex(8), userId: String(body.userId), deviceId,
+        displayName: String(body.displayName),
+        avatarUrl: typeof body.avatarUrl === "string" ? body.avatarUrl : undefined,
+        token: randomHex(24), isHost: p.members.length === 0, connected: false,
+        joinedAtMs: now, lastSeenMs: now,
+      };
+      p.members.push(member);
+    }
+    return { member, token: member.token };
+  }
   private broadcast(p: PartyState, frame: unknown, skipMemberId = "") {
     const payload = JSON.stringify(frame);
     for (const ws of this.ctx.getWebSockets()) {
@@ -434,90 +518,6 @@ export class PartyDirectory extends DurableObject<Env> {
     this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
   }
 
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === "/list" && request.method === "GET") {
-      const summaries = await this.ctx.storage.get<PartySummary[]>(this.key);
-      return json(Array.isArray(summaries) ? summaries : []);
-    }
-    if (url.pathname === "/exists" && request.method === "GET") {
-      const summaries = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
-      return json({ exists: summaries.some((item) => item.code === url.searchParams.get("code")) });
-    }
-    if (url.pathname === "/allow-create" && request.method === "GET") {
-      const ip = url.searchParams.get("ip") || "unknown";
-      const key = "create-rate:" + ip;
-      const now = Date.now();
-      const previous = await this.ctx.storage.get<{ startedAt: number; count: number }>(key);
-      if (!previous || now - previous.startedAt >= 60_000) {
-        await this.ctx.storage.put(key, { startedAt: now, count: 1 });
-        return json({ allowed: true });
-      }
-      if (previous.count >= 2) return json({ allowed: false });
-      await this.ctx.storage.put(key, { startedAt: previous.startedAt, count: previous.count + 1 });
-      return json({ allowed: true });
-    }
-    if (url.pathname === "/upsert" && request.method === "POST") {
-      let item: PartySummary;
-      try { item = await request.json<PartySummary>(); } catch { return error(400, "invalid_json", "Invalid JSON."); }
-      if (!item || typeof item.code !== "string" || !item.code) return error(422, "invalid_summary", "Invalid party summary.");
-      const items = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
-      await this.ctx.storage.put(this.key, [...items.filter((p) => p.code !== item.code), item]);
-      return json({ ok: true });
-    }
-    if (url.pathname === "/remove" && request.method === "POST") {
-      let body: { code?: string };
-      try { body = await request.json<{ code?: string }>(); } catch { return error(400, "invalid_json", "Invalid JSON."); }
-      const items = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
-      await this.ctx.storage.put(this.key, items.filter((p) => p.code !== body.code));
-      return json({ ok: true });
-    }
-    return error(404, "not_found", "Not found.");
-  }
-}
-
-export class PartyRoom extends DurableObject<Env> {
-  private readonly key = "party-state";
-  private readonly env: Env;
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env);
-    this.env = env;
-  }
-  private async load(): Promise<PartyState | null> {
-    return (await this.ctx.storage.get<PartyState>(this.key)) || null;
-  }
-  private async save(p: PartyState): Promise<void> {
-    p.touchedAtMs = Date.now();
-    await this.ctx.storage.put(this.key, p);
-    await updateDirectory(this.env, "upsert", summary(p));
-  }
-  private memberWire(m: Member) {
-    const { token: _token, deviceId: _deviceId, ...safe } = m;
-    return safe;
-  }
-  private async join(p: PartyState, body: Record<string, unknown>): Promise<{ member: Member; token: string }> {
-    const now = Date.now();
-    const deviceId = String(body.deviceId);
-    let member = p.members.find((m) => m.deviceId === deviceId);
-    if (member) {
-      member.userId = String(body.userId);
-      member.displayName = String(body.displayName);
-      member.avatarUrl = typeof body.avatarUrl === "string" ? body.avatarUrl : undefined;
-      member.lastSeenMs = now;
-      member.token = randomHex(24);
-    } else {
-      if (p.members.length >= p.maxMembers) throw new Error("party_full");
-      member = {
-        memberId: randomHex(8), userId: String(body.userId), deviceId,
-        displayName: String(body.displayName),
-        avatarUrl: typeof body.avatarUrl === "string" ? body.avatarUrl : undefined,
-        token: randomHex(24), isHost: p.members.length === 0, connected: false,
-        joinedAtMs: now, lastSeenMs: now,
-      };
-      p.members.push(member);
-    }
-    return { member, token: member.token };
-  }
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/_internal/health") return json({ ok: true, durableObject: "PartyRoom" });
