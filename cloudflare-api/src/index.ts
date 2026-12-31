@@ -27,6 +27,69 @@ interface Env {
   PARTIES: DurableObjectNamespace<PartyRoom>;
   DIRECTORY: DurableObjectNamespace<PartyDirectory>;
   ALLOWED_ORIGINS?: string;
+  FB_DATABASE_URL?: string;
+  FB_SERVICE_ACCOUNT_JSON?: string;
+}
+
+// Firebase Admin REST authentication. The service-account JSON is stored only as a Worker secret.
+let firebaseTokenCache: { token: string; expiresAt: number } | null = null;
+function base64url(value: string | Uint8Array): string {
+  const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/=/g, "").replace(/\\+/g, "-").replace(/\\//g, "_");
+}
+function pemBytes(pem: string): ArrayBuffer {
+  const body = pem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\\s/g, "");
+  const binary = atob(body);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+async function firebaseAccessToken(env: Env): Promise<string> {
+  if (firebaseTokenCache && firebaseTokenCache.expiresAt > Date.now() + 60_000) return firebaseTokenCache.token;
+  if (!env.FB_SERVICE_ACCOUNT_JSON) throw new Error("Firebase service-account secret is not configured.");
+  let account: { client_email?: string; private_key?: string };
+  try { account = JSON.parse(env.FB_SERVICE_ACCOUNT_JSON); }
+  catch { throw new Error("Firebase service-account secret is not valid JSON."); }
+  if (!account.client_email || !account.private_key) throw new Error("Firebase service-account JSON is missing client_email or private_key.");
+  const now = Math.floor(Date.now() / 1000);
+  const unsigned = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" })) + "." +
+    base64url(JSON.stringify({ iss: account.client_email, scope: "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 }));
+  const key = await crypto.subtle.importKey("pkcs8", pemBytes(account.private_key), { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned));
+  const assertion = unsigned + "." + base64url(new Uint8Array(signature));
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }),
+  });
+  if (!response.ok) throw new Error("Firebase OAuth token exchange failed (" + response.status + ").");
+  const result = await response.json<{ access_token: string; expires_in?: number }>();
+  if (!result.access_token) throw new Error("Firebase OAuth response did not include an access token.");
+  firebaseTokenCache = { token: result.access_token, expiresAt: Date.now() + (result.expires_in || 3600) * 1000 };
+  return result.access_token;
+}
+function firebasePartyUrl(env: Env, code: string, token: string): string {
+  const base = (env.FB_DATABASE_URL || "https://astro-tune-255f8-default-rtdb.asia-southeast1.firebasedatabase.app").replace(/\\/$/, "");
+  return base + "/astrotune/parties/" + encodeURIComponent(code) + ".json?access_token=" + encodeURIComponent(token);
+}
+async function firebaseReadParty(env: Env, code: string): Promise<PartyState | null> {
+  const token = await firebaseAccessToken(env);
+  const response = await fetch(firebasePartyUrl(env, code, token));
+  if (!response.ok) throw new Error("Firebase party read failed (" + response.status + ").");
+  return await response.json<PartyState | null>();
+}
+async function firebaseWriteParty(env: Env, party: PartyState): Promise<void> {
+  const token = await firebaseAccessToken(env);
+  const response = await fetch(firebasePartyUrl(env, party.code, token), {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(party),
+  });
+  if (!response.ok) throw new Error("Firebase party write failed (" + response.status + ").");
+}
+async function firebaseDeleteParty(env: Env, code: string): Promise<void> {
+  const token = await firebaseAccessToken(env);
+  const response = await fetch(firebasePartyUrl(env, code, token), { method: "DELETE" });
+  if (!response.ok) throw new Error("Firebase party delete failed (" + response.status + ").");
 }
 
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTUVWXYZ";
@@ -150,7 +213,7 @@ export default {
     const url = new URL(request.url);
     let response: Response;
     if (url.pathname === "/healthz" && request.method === "GET") {
-      response = json({ ok: true, service: "astrotune-api", serverMs: Date.now() });
+      response = json({ ok: true, service: "astrotune-api", firebaseConfigured: Boolean(env.FB_SERVICE_ACCOUNT_JSON), serverMs: Date.now() });
     } else if (url.pathname === "/api/time" && request.method === "GET") {
       response = json({ serverMs: Date.now() });
     } else if (url.pathname === "/api/parties" && request.method === "GET") {
@@ -286,11 +349,18 @@ export class PartyRoom extends DurableObject<Env> {
     super(ctx, env);
   }
   private async load(): Promise<PartyState | null> {
-    return (await this.ctx.storage.get<PartyState>(this.key)) || null;
+    const local = await this.ctx.storage.get<PartyState>(this.key);
+    if (local) return local;
+    const restored = await firebaseReadParty(this.env, this.id.name);
+    if (!restored) return null;
+    await this.ctx.storage.put(this.key, restored);
+    await updateDirectory(this.env, "upsert", summary(restored));
+    return restored;
   }
   private async save(p: PartyState): Promise<void> {
     p.touchedAtMs = Date.now();
     await this.ctx.storage.put(this.key, p);
+    await firebaseWriteParty(this.env, p);
     await updateDirectory(this.env, "upsert", summary(p));
   }
   private memberWire(m: Member) {
@@ -592,6 +662,7 @@ export class PartyRoom extends DurableObject<Env> {
       if (removed.isHost && p.members.length) p.members[0].isHost = true;
       if (!p.members.length) {
         await this.ctx.storage.delete(this.key);
+        await firebaseDeleteParty(this.env, p.code);
         await updateDirectory(this.env, "remove", p.code);
       } else await this.save(p);
       return json({ ok: true });
