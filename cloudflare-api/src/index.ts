@@ -189,6 +189,7 @@ export default {
         }
       }
     } else if (url.pathname.startsWith("/ws/parties/") && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      if (request.headers.get("Origin") && !origin) return error(403, "origin_not_allowed", "This website is not allowed to connect.");
       const wsMatch = url.pathname.match(/^\/ws\/parties\/([^/]+)$/);
       if (!wsMatch) response = error(404, "not_found", "WebSocket route not found.");
       else {
@@ -516,6 +517,17 @@ export class PartyRoom extends DurableObject<Env> {
     member.lastSeenMs = Date.now();
     await this.save(p);
     this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+    if (this.ctx.getWebSockets().length === 0) await this.ctx.storage.deleteAlarm();
+  }
+  async webSocketError(ws: WebSocket) {
+    await this.webSocketClose(ws);
+  }
+  async alarm() {
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const p = await this.load();
+    if (p) this.broadcast(p, this.stateFrame(p));
+    await this.ctx.storage.setAlarm(Date.now() + 5000);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -600,6 +612,7 @@ export class PartyRoom extends DurableObject<Env> {
       server.serializeAttachment({ memberId: member.memberId });
       member.connected = true;
       member.lastSeenMs = Date.now();
+      await this.ctx.storage.setAlarm(Date.now() + 5000);
       await this.save(p);
       server.send(JSON.stringify({ type: "welcome", you: this.memberWire(member), party: partyWire(p), serverMs: Date.now() }));
       this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
