@@ -21,7 +21,7 @@ type PartyState = {
 };
 type PartySummary = {
   code: string; host: string; users: number; messages: number; hostOnly: boolean;
-  nowPlaying: string; artwork: string; progress: number; duration: number;
+  nowPlaying: string; artist: string; artwork: string; progress: number; duration: number;
   isPlaying: boolean; updatedAtMs: number;
 };
 interface Env {
@@ -196,7 +196,8 @@ function summary(p: PartyState): PartySummary {
   return {
     code: p.code, host: host?.displayName || "Unknown host", users: p.members.length,
     messages: p.messageCount, hostOnly: p.hostOnlyControl,
-    nowPlaying: p.playback.track?.title || "", artwork: p.playback.track?.thumbnailUrl || "",
+    nowPlaying: p.playback.track?.title || "", artist: p.playback.track?.artist || "",
+    artwork: p.playback.track?.thumbnailUrl || "",
     progress: duration > 0 ? Math.min(rawProgress, duration) : rawProgress,
     duration, isPlaying: p.playback.isPlaying, updatedAtMs: now,
   };
