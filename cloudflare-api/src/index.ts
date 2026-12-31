@@ -351,7 +351,9 @@ export class PartyRoom extends DurableObject<Env> {
   private async load(): Promise<PartyState | null> {
     const local = await this.ctx.storage.get<PartyState>(this.key);
     if (local) return local;
-    const restored = await firebaseReadParty(this.env, this.id.name);
+    const code = await this.ctx.storage.get<string>("party-code");
+    if (!code) return null;
+    const restored = await firebaseReadParty(this.env, code);
     if (!restored) return null;
     await this.ctx.storage.put(this.key, restored);
     await updateDirectory(this.env, "upsert", summary(restored));
@@ -359,6 +361,7 @@ export class PartyRoom extends DurableObject<Env> {
   }
   private async save(p: PartyState): Promise<void> {
     p.touchedAtMs = Date.now();
+    await this.ctx.storage.put("party-code", p.code);
     await this.ctx.storage.put(this.key, p);
     await firebaseWriteParty(this.env, p);
     await updateDirectory(this.env, "upsert", summary(p));
