@@ -6,11 +6,12 @@
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [
-      { "name": "PARTIES", "class_name": "PartyRoom" }
+      { "name": "PARTIES", "class_name": "PartyRoom" },
+      { "name": "DIRECTORY", "class_name": "PartyDirectory" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["PartyRoom"] }
+    { "tag": "v1", "new_sqlite_classes": ["PartyRoom", "PartyDirectory"] }
   ],
   "vars": {
     "ALLOWED_ORIGINS": "https://astrotune-web.mlbbat.workers.dev"
