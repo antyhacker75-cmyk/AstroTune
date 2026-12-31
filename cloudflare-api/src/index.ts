@@ -174,7 +174,7 @@ export default {
           const id = env.PARTIES.idFromName(code);
           response = await env.PARTIES.get(id).fetch("https://party.internal/create", {
             method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify(body),
+            body: JSON.stringify({ ...body, code }),
           });
         }
       }
@@ -240,6 +240,11 @@ export class PartyDirectory extends DurableObject<Env> {
 
 export class PartyRoom extends DurableObject<Env> {
   private readonly key = "party-state";
+  private readonly env: Env;
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.env = env;
+  }
   private async load(): Promise<PartyState | null> {
     return (await this.ctx.storage.get<PartyState>(this.key)) || null;
   }
