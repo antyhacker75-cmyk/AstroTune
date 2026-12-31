@@ -282,10 +282,8 @@ export class PartyDirectory extends DurableObject<Env> {
 
 export class PartyRoom extends DurableObject<Env> {
   private readonly key = "party-state";
-  private readonly env: Env;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.env = env;
   }
   private async load(): Promise<PartyState | null> {
     return (await this.ctx.storage.get<PartyState>(this.key)) || null;
