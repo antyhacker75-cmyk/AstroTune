@@ -264,8 +264,8 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="bitchord-b96t.onrender.com"
-                    android:pathPattern="/invite/......" />
+                    android:host="astrotune-web.mlbbat.workers.dev"
+                    android:path="/invite.html" />
             </intent-filter>
 
             <!-- Custom scheme for Listen Together invites on custom server deployments. -->
