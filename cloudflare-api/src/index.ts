@@ -20,7 +20,7 @@ type PartyState = {
   };
 };
 type PartySummary = {
-  code: string; host: string; users: number; messages: number; hostOnly: boolean;
+  code: string; host: string; users: number; maxMembers: number; messages: number; hostOnly: boolean;
   nowPlaying: string; artist: string; artwork: string; videoId: string; progress: number; duration: number;
   isPlaying: boolean; updatedAtMs: number;
 };
@@ -195,7 +195,7 @@ function summary(p: PartyState): PartySummary {
     : p.playback.positionMs;
   return {
     code: p.code, host: host?.displayName || "Unknown host", users: p.members.length,
-    messages: p.messageCount, hostOnly: p.hostOnlyControl,
+    maxMembers: p.maxMembers, messages: p.messageCount, hostOnly: p.hostOnlyControl,
     nowPlaying: p.playback.track?.title || "", artist: p.playback.track?.artist || "",
     artwork: p.playback.track?.thumbnailUrl || "", videoId: p.playback.track?.videoId || "",
     progress: duration > 0 ? Math.min(rawProgress, duration) : rawProgress,
@@ -658,6 +658,7 @@ export class PartyRoom extends DurableObject<Env> {
       return json({
         code: p.code, hostName: host?.displayName || "", memberCount: p.members.length,
         maxMembers: p.maxMembers, isFull: p.members.length >= p.maxMembers,
+        hostOnlyControl: p.hostOnlyControl,
         users: [...p.members].sort((a, b) => a.joinedAtMs - b.joinedAtMs).map((m) => ({
           displayName: m.displayName, avatarUrl: m.avatarUrl || null, isHost: m.isHost,
         })),
