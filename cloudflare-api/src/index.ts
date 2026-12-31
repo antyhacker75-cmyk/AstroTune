@@ -37,10 +37,10 @@ function base64url(value: string | Uint8Array): string {
   const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
   let binary = "";
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary).replace(/=/g, "").replace(/\\+/g, "-").replace(/\\//g, "_");
+  return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 function pemBytes(pem: string): ArrayBuffer {
-  const body = pem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\\s/g, "");
+  const body = pem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, "");
   const binary = atob(body);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -70,7 +70,7 @@ async function firebaseAccessToken(env: Env): Promise<string> {
   return result.access_token;
 }
 function firebasePartyUrl(env: Env, code: string, token: string): string {
-  const base = (env.FB_DATABASE_URL || "https://astro-tune-255f8-default-rtdb.asia-southeast1.firebasedatabase.app").replace(/\\/$/, "");
+  const base = (env.FB_DATABASE_URL || "https://astro-tune-255f8-default-rtdb.asia-southeast1.firebasedatabase.app").replace(/\/$/, "");
   return base + "/astrotune/parties/" + encodeURIComponent(code) + ".json?access_token=" + encodeURIComponent(token);
 }
 async function firebaseReadParty(env: Env, code: string): Promise<PartyState | null> {
