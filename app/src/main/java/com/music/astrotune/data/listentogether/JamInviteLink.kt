@@ -67,10 +67,13 @@ object JamInviteLink {
             return ParsedJamInvite(code = code, serverUrl = server)
         }
 
-        // 2. Official web domain: https://bitchord.kushagrasingh.in/invite/<CODE>
+        // 2. AstroTune web invite: /invite.html?code=<CODE>
         if (scheme == "https" && host == HOST) {
-            val match = INVITE_PATH.matchEntire(uri.path.orEmpty()) ?: return null
-            val code = match.groupValues[1].uppercase()
+            val path = uri.path.orEmpty()
+            val candidate = INVITE_PATH.matchEntire(path)?.groupValues?.get(1)
+                ?: if (path == "/invite.html") extractQueryParam(query, "code") else null
+                ?: return null
+            val code = cleanCode(candidate) ?: return null
             return ParsedJamInvite(code = code, serverUrl = server)
         }
 
@@ -79,13 +82,12 @@ object JamInviteLink {
 
     fun url(code: String, customServer: String? = null): String {
         val base = customServer?.trim()?.trimEnd('/')
-        val invite = "$ORIGIN/invite/${code.uppercase()}"
-        return if (!base.isNullOrBlank() && !base.equals(ORIGIN, ignoreCase = true)) {
+        val params = mutableListOf("code=${code.uppercase()}")
+        if (!base.isNullOrBlank() && !base.equals(ORIGIN, ignoreCase = true)) {
             val encoded = runCatching { URLEncoder.encode(base, "UTF-8") }.getOrDefault(base)
-            "$invite?server=$encoded"
-        } else {
-            invite
+            params += "server=$encoded"
         }
+        return "$ORIGIN/invite.html?${params.joinToString("&")}"
     }
 
     fun schemeUrl(code: String, customServer: String? = null): String {
