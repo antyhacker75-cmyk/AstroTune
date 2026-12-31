@@ -1,50 +1,51 @@
 # AstroTune Cloudflare API
 
-This directory is the separate Cloudflare Worker backend. The existing
-`astrotune-web` Worker remains the static website and must not be replaced.
+This is the separate Cloudflare Worker backend. Keep the existing
+`astrotune-web` Worker as the static website; do not replace it.
 
-## Current status
+## Implemented in this branch
 
-**Scaffold only — not a replacement for the Render backend yet.**
+- `GET /healthz` and `GET /api/time`
+- `GET /api/parties` returns the exact summary fields used by the current
+  `parties.html` and `invite.html` pages.
+- `POST /api/parties` creates a six-character party and joins the creator.
+- `POST /api/parties/{code}/join` joins a party, including same-device
+  rejoin with token rotation.
+- `GET /api/parties/{code}` returns a snapshot only with a valid bearer token.
+- `GET /api/parties/{code}/preview` returns the public member preview.
+- `POST /api/parties/{code}/leave` removes the authenticated member.
+- Party state and the public directory are stored in SQLite-backed Durable
+  Objects. Member tokens and device IDs are excluded from public responses.
+- Party creation is limited to two requests per IP per minute.
 
-Implemented:
-- `GET /healthz`
-- `GET /api/time`
-- Cloudflare Durable Object binding and SQLite-backed class declaration
-- CORS allowlist for the current static UI origin
+## Still not implemented
 
-Not implemented yet:
-- Party creation, joining, leaving, snapshots, and preview
-- Member-token authentication and authorization
-- WebSocket protocol, playback synchronization, queue, and host controls
-- Presence counters and badge endpoint
+This is **not yet a complete replacement for the Render backend**. The
+following remain to be ported and tested:
+
+- WebSocket connections and the original `bitchord.v1` protocol
+- Playback controls, server-clock synchronization, queue updates, and host controls
+- Disconnect grace periods, expiry sweeps, and full party lifecycle behavior
+- Presence counters and the live badge endpoint
 - Firebase Realtime Database persistence
 
-Until those pieces are ported and tested, party routes return HTTP 501. Do not point
-the production UI at this API yet and do not loosen Firebase database rules.
+Do not deploy this branch as the production backend yet. Do not change the
+Firebase Realtime Database rules; keep them closed until server-side Firebase
+access has been implemented and tested. Never commit a service-account JSON
+file or put its contents in frontend code.
 
-## Cloudflare setup
+## Cloudflare configuration
 
-From this directory, deploy with Wrangler after dependencies are installed:
+The Wrangler configuration declares SQLite-backed Durable Object classes.
+The `PartyRoom` object owns each party's state; `PartyDirectory` owns the
+active-party summaries and create-rate-limit counters.
 
-```sh
-npm install --save-dev wrangler typescript
-npx wrangler deploy
-```
-
-The Durable Object migration in `wrangler.jsonc` creates the `PartyRoom`
-SQLite-backed Durable Object class.
-
-## Firebase security
-
-The Firebase Realtime Database rules should remain closed. The service-account
-JSON must never be committed to GitHub or placed in frontend code. Once the
-Firebase Admin REST integration is implemented, add credentials as encrypted
-Cloudflare Worker secrets.
+Before deployment, install the Worker dependencies and run a TypeScript check
+or Wrangler dry run. Deploy only after the remaining protocol work and tests
+are complete.
 
 ## Original backend contract
 
-The migration target is the Go service in `../backend`. Preserve its JSON field
-names, status codes, token secrecy, WebSocket subprotocol behavior, queue rules,
-and playback clock semantics. See `../backend/README.md` for the documented
-wire protocol.
+The migration target is the Go service in `../backend`. Preserve its JSON
+field names, status codes, token secrecy, WebSocket subprotocol behavior,
+queue rules, and playback clock semantics. See `../backend/README.md`.
