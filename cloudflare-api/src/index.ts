@@ -161,6 +161,15 @@ export default {
       if (!body) response = error(400, "invalid_json", "A valid JSON object is required.");
       else if (validateJoin(body)) response = error(422, "validation_error", validateJoin(body)!);
       else {
+        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+        const limiterId = env.DIRECTORY.idFromName("active-parties");
+        const limitResponse = await env.DIRECTORY.get(limiterId).fetch(
+          "https://directory.internal/allow-create?ip=" + encodeURIComponent(ip)
+        );
+        const limit = await limitResponse.json<{ allowed: boolean }>();
+        if (!limit.allowed) {
+          response = error(429, "create_rate_limited", "You can create up to two parties per minute. Please try again shortly.");
+        } else {
         let code = "";
         for (let i = 0; i < 8; i++) {
           const candidate = newCode();
@@ -176,6 +185,7 @@ export default {
             method: "POST", headers: { "content-type": "application/json" },
             body: JSON.stringify({ ...body, code }),
           });
+        }
         }
       }
     } else {
@@ -218,6 +228,19 @@ export class PartyDirectory extends DurableObject<Env> {
     if (url.pathname === "/exists" && request.method === "GET") {
       const summaries = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
       return json({ exists: summaries.some((item) => item.code === url.searchParams.get("code")) });
+    }
+    if (url.pathname === "/allow-create" && request.method === "GET") {
+      const ip = url.searchParams.get("ip") || "unknown";
+      const key = "create-rate:" + ip;
+      const now = Date.now();
+      const previous = await this.ctx.storage.get<{ startedAt: number; count: number }>(key);
+      if (!previous || now - previous.startedAt >= 60_000) {
+        await this.ctx.storage.put(key, { startedAt: now, count: 1 });
+        return json({ allowed: true });
+      }
+      if (previous.count >= 2) return json({ allowed: false });
+      await this.ctx.storage.put(key, { startedAt: previous.startedAt, count: previous.count + 1 });
+      return json({ allowed: true });
     }
     if (url.pathname === "/upsert" && request.method === "POST") {
       let item: PartySummary;
