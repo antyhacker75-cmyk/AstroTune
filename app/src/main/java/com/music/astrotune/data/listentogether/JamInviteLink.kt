@@ -71,7 +71,7 @@ object JamInviteLink {
         if (scheme == "https" && host == HOST) {
             val path = uri.path.orEmpty()
             val candidate = INVITE_PATH.matchEntire(path)?.groupValues?.get(1)
-                ?: if (path == "/invite.html") extractQueryParam(query, "code") else null
+                ?: (if (path == "/invite.html") extractQueryParam(query, "code") else null)
                 ?: return null
             val code = cleanCode(candidate) ?: return null
             return ParsedJamInvite(code = code, serverUrl = server)
