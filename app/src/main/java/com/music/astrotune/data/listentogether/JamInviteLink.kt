@@ -16,10 +16,10 @@ data class ParsedJamInvite(
 /** Relays a BitChord web or scheme invite from [com.music.astrotune.MainActivity] to Compose. */
 object JamInviteLink {
 
-    const val ORIGIN = "https://bitchord-b96t.onrender.com"
+    const val ORIGIN = "https://astrotune-web.mlbbat.workers.dev"
 
     private const val EXTRA_CONSUMED = "bitchord.jamInviteConsumed"
-    private const val HOST = "bitchord-b96t.onrender.com"
+    private const val HOST = "astrotune-web.mlbbat.workers.dev"
     private const val CUSTOM_SCHEME = "bitchord"
     private const val CUSTOM_HOST = "party"
 
@@ -79,10 +79,12 @@ object JamInviteLink {
 
     fun url(code: String, customServer: String? = null): String {
         val base = customServer?.trim()?.trimEnd('/')
+        val invite = "$ORIGIN/invite/${code.uppercase()}"
         return if (!base.isNullOrBlank() && !base.equals(ORIGIN, ignoreCase = true)) {
-            "$base/invite/${code.uppercase()}"
+            val encoded = runCatching { URLEncoder.encode(base, "UTF-8") }.getOrDefault(base)
+            "$invite?server=$encoded"
         } else {
-            "$ORIGIN/invite/${code.uppercase()}"
+            invite
         }
     }
 
