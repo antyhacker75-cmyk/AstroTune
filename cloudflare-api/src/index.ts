@@ -1,39 +1,62 @@
 import { DurableObject } from "cloudflare:workers";
 
-interface PartySummary {
-  code: string;
-  host: string;
-  users: number;
-  messages: number;
-  hostOnly: boolean;
-  nowPlaying: string;
-  artwork: string;
-  updatedAtMs: number;
-}
-
+type Member = {
+  memberId: string; userId: string; deviceId: string; displayName: string;
+  avatarUrl?: string; token: string; isHost: boolean; connected: boolean;
+  joinedAtMs: number; lastSeenMs: number;
+};
+type Track = {
+  videoId: string; title: string; artist: string; thumbnailUrl?: string;
+  durationMs?: number; fromAutoplay: boolean;
+};
+type PartyState = {
+  code: string; createdAtMs: number; touchedAtMs: number; maxMembers: number;
+  hostOnlyControl: boolean; messageCount: number; members: Member[];
+  playback: {
+    seq: number; track: Track | null; queue: Track[]; queueIndex: number;
+    queueSeq: number; isPlaying: boolean; positionMs: number; anchorMs: number;
+    updatedBy: string | null; startedBy: string | null; startedByName: string | null;
+    autoplayEnabled: boolean; updatedAtMs: number;
+  };
+};
+type PartySummary = {
+  code: string; host: string; users: number; messages: number; hostOnly: boolean;
+  nowPlaying: string; artwork: string; updatedAtMs: number;
+};
 interface Env {
   PARTIES: DurableObjectNamespace<PartyRoom>;
   DIRECTORY: DurableObjectNamespace<PartyDirectory>;
   ALLOWED_ORIGINS?: string;
 }
 
+const alphabet = "0123456789ABCDEFGHJKMNPQRSTUVWXYZ";
+function randomHex(bytes: number): string {
+  const data = new Uint8Array(bytes);
+  crypto.getRandomValues(data);
+  return Array.from(data, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function newCode(): string {
+  const data = new Uint32Array(6);
+  crypto.getRandomValues(data);
+  return Array.from(data, (n) => alphabet[n % alphabet.length]).join("");
+}
+function normalizeCode(value: string): string {
+  return value.toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/[ILO]/g, (c) => c === "O" ? "0" : "1");
+}
 function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
   return new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8", ...headers },
+    status, headers: { "content-type": "application/json; charset=utf-8", ...headers },
   });
 }
-
+function error(status: number, code: string, message: string): Response {
+  return json({ error: code, message }, status);
+}
 function allowedOrigin(request: Request, env: Env): string | null {
   const origin = request.headers.get("Origin");
   if (!origin) return null;
-  const allowed = (env.ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
+  const allowed = (env.ALLOWED_ORIGINS || "").split(",").map((v) => v.trim()).filter(Boolean);
   return allowed.includes(origin) ? origin : null;
 }
-
 function withCors(response: Response, origin: string | null): Response {
   if (!origin) return response;
   const headers = new Headers(response.headers);
@@ -41,10 +64,79 @@ function withCors(response: Response, origin: string | null): Response {
   headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
   headers.set("access-control-allow-headers", "Content-Type, Authorization");
   headers.set("vary", "Origin");
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+async function readJson(request: Request): Promise<Record<string, unknown> | null> {
+  const length = Number(request.headers.get("content-length") || "0");
+  if (length > 16 * 1024) return null;
+  try {
+    const text = await request.text();
+    if (text.length > 16 * 1024) return null;
+    const value = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch { return null; }
+}
+function validateJoin(body: Record<string, unknown>): string | null {
+  for (const key of ["userId", "deviceId", "displayName"]) {
+    if (typeof body[key] !== "string") return key + " is required";
+    const value = (body[key] as string).trim();
+    const max = key === "displayName" ? 80 : 128;
+    if (!value || value.length > max) return key + " has an invalid length";
+    body[key] = value;
+  }
+  if (body.avatarUrl !== undefined && body.avatarUrl !== null) {
+    if (typeof body.avatarUrl !== "string" || body.avatarUrl.length > 1000 ||
+      !/^https?:\/\//i.test(body.avatarUrl)) return "avatarUrl must be an http(s) URL";
+  }
+  if (body.maxMembers !== undefined &&
+    (!Number.isInteger(body.maxMembers) || Number(body.maxMembers) < 2 || Number(body.maxMembers) > 10)) {
+    return "maxMembers must be between 2 and 10";
+  }
+  return null;
+}
+function bearer(request: Request): string {
+  const value = request.headers.get("Authorization") || "";
+  const match = value.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : "";
+}
+function playbackWire(p: PartyState["playback"], now: number) {
+  const effective = p.isPlaying ? p.positionMs + Math.max(0, now - p.anchorMs) : p.positionMs;
+  const duration = p.track?.durationMs;
+  return {
+    seq: p.seq, track: p.track, queueSeq: p.queueSeq, queueIndex: p.queueIndex,
+    queueLength: p.queue.length, isPlaying: p.isPlaying, positionMs: p.positionMs,
+    anchorMs: p.anchorMs, effectivePositionMs: duration ? Math.min(effective, duration) : effective,
+    updatedBy: p.updatedBy, startedBy: p.startedBy, startedByName: p.startedByName,
+    autoplayEnabled: p.autoplayEnabled, updatedAtMs: p.updatedAtMs,
+  };
+}
+function partyWire(p: PartyState) {
+  const now = Date.now();
+  const members = [...p.members].sort((a, b) => a.joinedAtMs - b.joinedAtMs);
+  return {
+    code: p.code, createdAtMs: p.createdAtMs, maxMembers: p.maxMembers,
+    hostOnlyControl: p.hostOnlyControl,
+    members: members.map(({ token: _token, deviceId: _deviceId, ...safe }) => safe),
+    playback: playbackWire(p.playback, now),
+    queue: { seq: p.playback.queueSeq, index: p.playback.queueIndex, items: p.playback.queue },
+    serverMs: now,
+  };
+}
+function summary(p: PartyState): PartySummary {
+  const host = p.members.find((m) => m.isHost);
+  return {
+    code: p.code, host: host?.displayName || "Unknown host", users: p.members.length,
+    messages: p.messageCount, hostOnly: p.hostOnlyControl,
+    nowPlaying: p.playback.track?.title || "", artwork: p.playback.track?.thumbnailUrl || "",
+    updatedAtMs: Date.now(),
+  };
+}
+async function updateDirectory(env: Env, operation: "upsert" | "remove", value: PartySummary | string) {
+  const id = env.DIRECTORY.idFromName("active-parties");
+  const stub = env.DIRECTORY.get(id);
+  await stub.fetch("https://directory.internal/" + operation, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(operation === "upsert" ? value : { code: value }),
   });
 }
 
@@ -52,93 +144,205 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const origin = allowedOrigin(request, env);
     if (request.method === "OPTIONS") {
-      if (request.headers.get("Origin") && !origin) {
-        return json({ error: "origin_not_allowed" }, 403);
-      }
+      if (request.headers.get("Origin") && !origin) return json({ error: "origin_not_allowed" }, 403);
       return withCors(new Response(null, { status: 204 }), origin);
     }
-
     const url = new URL(request.url);
     let response: Response;
-
     if (url.pathname === "/healthz" && request.method === "GET") {
       response = json({ ok: true, service: "astrotune-api", serverMs: Date.now() });
     } else if (url.pathname === "/api/time" && request.method === "GET") {
       response = json({ serverMs: Date.now() });
     } else if (url.pathname === "/api/parties" && request.method === "GET") {
-      // The web UI expects a plain array with these exact summary fields.
-      // It will remain empty until party creation and room updates are ported.
       const id = env.DIRECTORY.idFromName("active-parties");
-      const directory = env.DIRECTORY.get(id);
-      response = await directory.fetch("https://directory.internal/list");
+      response = await env.DIRECTORY.get(id).fetch("https://directory.internal/list");
+    } else if (url.pathname === "/api/parties" && request.method === "POST") {
+      const body = await readJson(request);
+      if (!body) response = error(400, "invalid_json", "A valid JSON object is required.");
+      else if (validateJoin(body)) response = error(422, "validation_error", validateJoin(body)!);
+      else {
+        let code = "";
+        for (let i = 0; i < 8; i++) {
+          const candidate = newCode();
+          const listId = env.DIRECTORY.idFromName("active-parties");
+          const listResponse = await env.DIRECTORY.get(listId).fetch("https://directory.internal/exists?code=" + candidate);
+          const exists = await listResponse.json<{ exists: boolean }>();
+          if (!exists.exists) { code = candidate; break; }
+        }
+        if (!code) response = error(503, "code_exhausted", "Could not allocate a party code.");
+        else {
+          const id = env.PARTIES.idFromName(code);
+          response = await env.PARTIES.get(id).fetch("https://party.internal/create", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          });
+        }
+      }
     } else {
-      // Party creation, membership, authentication, playback and WebSockets
-      // remain disabled until their complete protocol implementation is ready.
-      response = json({
-        error: "not_implemented",
-        message: "The AstroTune party backend migration is still in progress.",
-      }, 501);
+      const match = url.pathname.match(/^\/api\/parties\/([^/]+)(?:\/(join|preview|leave))?$/);
+      if (match) {
+        const code = normalizeCode(decodeURIComponent(match[1]));
+        if (code.length !== 6) response = error(404, "no_such_party", "No party with that code.");
+        else if (match[2] === "preview" && request.method === "GET") {
+          response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/preview");
+        } else if (match[2] === "join" && request.method === "POST") {
+          const body = await readJson(request);
+          const invalid = body ? validateJoin(body) : "A valid JSON object is required.";
+          response = invalid ? error(body ? 422 : 400, body ? "validation_error" : "invalid_json", invalid) :
+            await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/join", {
+              method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+            });
+        } else if (!match[2] && request.method === "GET") {
+          response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/snapshot", {
+            headers: { authorization: "Bearer " + bearer(request) },
+          });
+        } else if (match[2] === "leave" && request.method === "POST") {
+          response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/leave", {
+            method: "POST", headers: { authorization: "Bearer " + bearer(request) },
+          });
+        } else response = error(405, "method_not_allowed", "Method not allowed.");
+      } else response = error(404, "not_found", "Route not found.");
     }
-
     return withCors(response, origin);
   },
 };
 
 export class PartyDirectory extends DurableObject<Env> {
   private readonly key = "active-party-summaries";
-
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/list" && request.method === "GET") {
       const summaries = await this.ctx.storage.get<PartySummary[]>(this.key);
       return json(Array.isArray(summaries) ? summaries : []);
     }
-
-    // These internal operations are used by PartyRoom after its lifecycle
-    // handlers are implemented. They are not exposed as public Worker routes.
-    if (url.pathname === "/upsert" && request.method === "POST") {
-      let summary: PartySummary;
-      try {
-        summary = await request.json<PartySummary>();
-      } catch {
-        return json({ error: "invalid_json" }, 400);
-      }
-      if (!summary || typeof summary.code !== "string" || !summary.code.trim()) {
-        return json({ error: "invalid_summary" }, 422);
-      }
+    if (url.pathname === "/exists" && request.method === "GET") {
       const summaries = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
-      const next = summaries.filter((item) => item.code !== summary.code);
-      next.push(summary);
-      await this.ctx.storage.put(this.key, next);
+      return json({ exists: summaries.some((item) => item.code === url.searchParams.get("code")) });
+    }
+    if (url.pathname === "/upsert" && request.method === "POST") {
+      let item: PartySummary;
+      try { item = await request.json<PartySummary>(); } catch { return error(400, "invalid_json", "Invalid JSON."); }
+      if (!item || typeof item.code !== "string" || !item.code) return error(422, "invalid_summary", "Invalid party summary.");
+      const items = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
+      await this.ctx.storage.put(this.key, [...items.filter((p) => p.code !== item.code), item]);
       return json({ ok: true });
     }
-
     if (url.pathname === "/remove" && request.method === "POST") {
       let body: { code?: string };
-      try {
-        body = await request.json<{ code?: string }>();
-      } catch {
-        return json({ error: "invalid_json" }, 400);
-      }
-      if (!body.code) return json({ error: "invalid_code" }, 422);
-      const summaries = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
-      await this.ctx.storage.put(this.key, summaries.filter((item) => item.code !== body.code));
+      try { body = await request.json<{ code?: string }>(); } catch { return error(400, "invalid_json", "Invalid JSON."); }
+      const items = (await this.ctx.storage.get<PartySummary[]>(this.key)) || [];
+      await this.ctx.storage.put(this.key, items.filter((p) => p.code !== body.code));
       return json({ ok: true });
     }
-
-    return json({ error: "not_found" }, 404);
+    return error(404, "not_found", "Not found.");
   }
 }
 
 export class PartyRoom extends DurableObject<Env> {
+  private readonly key = "party-state";
+  private async load(): Promise<PartyState | null> {
+    return (await this.ctx.storage.get<PartyState>(this.key)) || null;
+  }
+  private async save(p: PartyState): Promise<void> {
+    p.touchedAtMs = Date.now();
+    await this.ctx.storage.put(this.key, p);
+    await updateDirectory(this.env, "upsert", summary(p));
+  }
+  private memberWire(m: Member) {
+    const { token: _token, deviceId: _deviceId, ...safe } = m;
+    return safe;
+  }
+  private async join(p: PartyState, body: Record<string, unknown>): Promise<{ member: Member; token: string }> {
+    const now = Date.now();
+    const deviceId = String(body.deviceId);
+    let member = p.members.find((m) => m.deviceId === deviceId);
+    if (member) {
+      member.userId = String(body.userId);
+      member.displayName = String(body.displayName);
+      member.avatarUrl = typeof body.avatarUrl === "string" ? body.avatarUrl : undefined;
+      member.lastSeenMs = now;
+      member.token = randomHex(24);
+    } else {
+      if (p.members.length >= p.maxMembers) throw new Error("party_full");
+      member = {
+        memberId: randomHex(8), userId: String(body.userId), deviceId,
+        displayName: String(body.displayName),
+        avatarUrl: typeof body.avatarUrl === "string" ? body.avatarUrl : undefined,
+        token: randomHex(24), isHost: p.members.length === 0, connected: false,
+        joinedAtMs: now, lastSeenMs: now,
+      };
+      p.members.push(member);
+    }
+    return { member, token: member.token };
+  }
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/_internal/health") {
-      return json({ ok: true, durableObject: "PartyRoom" });
+    if (url.pathname === "/_internal/health") return json({ ok: true, durableObject: "PartyRoom" });
+    if (url.pathname === "/create" && request.method === "POST") {
+      if (await this.load()) return error(409, "code_in_use", "Party code is already in use.");
+      const body = await readJson(request);
+      if (!body) return error(400, "invalid_json", "Invalid JSON.");
+      const now = Date.now();
+      const p: PartyState = {
+        code: String(body.code || ""), createdAtMs: now, touchedAtMs: now,
+        maxMembers: Number.isInteger(body.maxMembers) ? Number(body.maxMembers) : 5,
+        hostOnlyControl: false, messageCount: 0, members: [],
+        playback: {
+          seq: 0, track: null, queue: [], queueIndex: -1, queueSeq: 0,
+          isPlaying: false, positionMs: 0, anchorMs: now, updatedBy: null,
+          startedBy: null, startedByName: null,
+          autoplayEnabled: typeof body.autoplayEnabled === "boolean" ? body.autoplayEnabled : false,
+          updatedAtMs: now,
+        },
+      };
+      const joined = await this.join(p, body);
+      await this.save(p);
+      return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) }, 201);
     }
-    return json({
-      error: "not_implemented",
-      message: "PartyRoom protocol handlers have not been ported yet.",
-    }, 501);
+    if (url.pathname === "/join" && request.method === "POST") {
+      const p = await this.load();
+      if (!p) return error(404, "no_such_party", "No party with that code.");
+      const body = await readJson(request);
+      if (!body) return error(400, "invalid_json", "Invalid JSON.");
+      const existing = p.members.find((m) => m.deviceId === String(body.deviceId));
+      if (!existing && p.members.length >= p.maxMembers) return error(409, "party_full", "This party is full (" + p.maxMembers + " devices).");
+      const joined = await this.join(p, body);
+      await this.save(p);
+      return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) });
+    }
+    if (url.pathname === "/snapshot" && request.method === "GET") {
+      const p = await this.load();
+      if (!p) return error(404, "no_such_party", "No party with that code.");
+      const token = bearer(request);
+      if (!token || !p.members.some((m) => m.token === token)) return error(401, "bad_token", "This device is not a member of that party.");
+      return json(partyWire(p));
+    }
+    if (url.pathname === "/preview" && request.method === "GET") {
+      const p = await this.load();
+      if (!p) return error(404, "no_such_party", "No party with that code.");
+      const host = p.members.find((m) => m.isHost);
+      return json({
+        code: p.code, hostName: host?.displayName || "", memberCount: p.members.length,
+        maxMembers: p.maxMembers, isFull: p.members.length >= p.maxMembers,
+        users: [...p.members].sort((a, b) => a.joinedAtMs - b.joinedAtMs).map((m) => ({
+          displayName: m.displayName, avatarUrl: m.avatarUrl || null, isHost: m.isHost,
+        })),
+      });
+    }
+    if (url.pathname === "/leave" && request.method === "POST") {
+      const p = await this.load();
+      if (!p) return error(404, "no_such_party", "No party with that code.");
+      const token = bearer(request);
+      const index = p.members.findIndex((m) => m.token === token);
+      if (!token || index < 0) return error(401, "bad_token", "This device is not a member of that party.");
+      const [removed] = p.members.splice(index, 1);
+      if (removed.isHost && p.members.length) p.members[0].isHost = true;
+      if (!p.members.length) {
+        await this.ctx.storage.delete(this.key);
+        await updateDirectory(this.env, "remove", p.code);
+      } else await this.save(p);
+      return json({ ok: true });
+    }
+    return error(404, "not_found", "Not found.");
   }
 }
