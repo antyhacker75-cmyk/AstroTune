@@ -1,5 +1,7 @@
 # AstroTune Cloudflare API
 
+#Cloudflare deployment trigger.
+
 This is the separate Cloudflare Worker backend. Keep the existing
 `astrotune-web` Worker as the static website; do not replace it.
 
