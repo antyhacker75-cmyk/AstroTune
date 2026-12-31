@@ -54,11 +54,11 @@ android {
         create("dev") {
             dimension = "env"
             applicationId = "com.dev.astrotune"
-            resValue("string", "app_name", "BitChord Dev")
+            resValue("string", "app_name", "AstroTune Dev")
         }
         create("prod") {
             dimension = "env"
-            resValue("string", "app_name", "BitChord")
+            resValue("string", "app_name", "AstroTune")
         }
     }
 
@@ -139,7 +139,7 @@ kotlin {
 // Named after the phone APKs (BitChord-v1.8.apk) but with their own prefix, so
 // the phone's updater — which only takes assets starting "BitChord-" — can never
 // pick a watch APK by mistake.
-base.archivesName.set("BitChordWear")
+base.archivesName.set("AstroTuneWear")
 
 dependencies {
     implementation("androidx.wear.compose:compose-material3:1.6.2")
@@ -154,8 +154,8 @@ dependencies {
 
     // The watch as the speaker: a player reading from the phone, in a session
     // so it plays on with the screen off. Same Media3 as the phone app.
-    implementation("androidx.media3:media3-exoplayer:1.11.0")
-    implementation("androidx.media3:media3-session:1.11.0")
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-session:1.11.1")
 
     // The Data Layer: state from the phone, commands to it.
     implementation("com.google.android.gms:play-services-wearable:20.0.1")

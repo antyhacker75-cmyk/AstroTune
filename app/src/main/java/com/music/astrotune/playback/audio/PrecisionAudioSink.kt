@@ -11,7 +11,6 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import com.music.astrotune.BuildConfig
 import com.music.astrotune.playback.AudioOutputStatus
-import com.music.astrotune.playback.audio.usb.DirectAudioOutput
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -63,7 +62,6 @@ class PrecisionAudioSink(
     private val delegate: AudioSink,
     val dspChain: DspChain,
     private val enableFloatOutput: Boolean,
-    val directAudioOutput: DirectAudioOutput? = null,
     private val preferredOutputEncodingProvider: ((Format) -> PcmEncoding?)? = null,
     /**
      * Whether this sink is the one the listener can currently hear.
@@ -136,6 +134,9 @@ class PrecisionAudioSink(
      * between the two is how far ahead of the speaker the chain is running.
      */
     private var processedEndUs: Long = C.TIME_UNSET
+
+    /** The output stream offset the renderer last set, so a block's own track time can be told (Karaoke). */
+    private var streamOffsetUs = 0L
 
     override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
         val format = audioSinkConfig.format
@@ -341,7 +342,11 @@ class PrecisionAudioSink(
                 }
             }
 
+            val trackBlockUs = advanceTimestamp(presentationTimeUs, framesEmittedForInput)
+
             // Process normalized Float32 samples through custom DSP chain
+            dspChain.karaoke.blockTrackUs =
+                if (trackBlockUs == C.TIME_UNSET) C.TIME_UNSET else trackBlockUs - streamOffsetUs
             dspChain.process(audioBlock)
 
             // Encode processed samples to target PCM output buffer (Float32 or PCM16)
@@ -350,6 +355,7 @@ class PrecisionAudioSink(
                 sourceBlock = audioBlock,
                 encoding = outEncoding,
                 outputBuffer = outputByteBuffer,
+                dither = outEncoding == PcmEncoding.PCM_16BIT && inEncoding != PcmEncoding.PCM_16BIT,
             )
             outputByteBuffer.flip()
 
@@ -364,9 +370,10 @@ class PrecisionAudioSink(
             pendingAccessUnitCount = blockAccessUnits
             framesEmittedForInput += decodedFrames
 
+
             val consumed = delegate.handleBuffer(
                 outputByteBuffer,
-                blockTimeUs,
+                pendingPresentationTimeUs,
                 blockAccessUnits,
             )
 
@@ -401,6 +408,7 @@ class PrecisionAudioSink(
      */
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
         if (streaming) dspChain.onStreamBoundary()
+        streamOffsetUs = outputStreamOffsetUs
         super.setOutputStreamOffsetUs(outputStreamOffsetUs)
     }
 
@@ -412,12 +420,15 @@ class PrecisionAudioSink(
      * free.
      */
     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
-        val position = super.getCurrentPositionUs(sourceEnded)
+        val delegatePosition = super.getCurrentPositionUs(sourceEnded)
+        if (delegatePosition == AudioSink.CURRENT_POSITION_NOT_SET) return delegatePosition
+        val position = delegatePosition
         val processed = processedEndUs
-        if (position != AudioSink.CURRENT_POSITION_NOT_SET && processed != C.TIME_UNSET) {
+        if (processed != C.TIME_UNSET) {
             dspChain.transition.leadUs = (processed - position).coerceAtLeast(0L)
         }
-        return position
+        // Karaoke holds the audio back a fixed amount; the player is told what is heard.
+        return position - dspChain.karaoke.latencyUs
     }
 
     override fun flush() {

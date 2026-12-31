@@ -12,26 +12,37 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.music.astrotune.data.listentogether.ListenTogether
 import com.music.astrotune.data.settings.AppSettings
 import com.music.astrotune.data.settings.MixBlend
+import com.music.astrotune.data.settings.MixDeck
+import com.music.astrotune.data.settings.MixTransitionView
+import com.music.astrotune.playback.audio.bitperfect.BitPerfectOutput
 import com.music.astrotune.data.settings.SmartAnalysis
 import com.music.astrotune.data.settings.TrackAnalysisState
 import com.music.astrotune.data.settings.TransitionWindow
-import com.music.astrotune.playback.smart.CrossfadeMode
-import com.music.astrotune.playback.smart.FILTER_ECHO_AT
-import com.music.astrotune.playback.smart.FilterTransitionVariant
+import com.music.astrotune.data.model.QueueEntryIdentity
+import com.music.astrotune.playback.smart.MixLane
+import com.music.astrotune.playback.smart.MixPlanInput
+import com.music.astrotune.playback.smart.MixPlanner
+import com.music.astrotune.playback.smart.MixStyle
+import com.music.astrotune.playback.smart.MixStyleId
+import com.music.astrotune.playback.smart.MixStyles
+import com.music.astrotune.playback.smart.MixWaveform
 import com.music.astrotune.playback.smart.TrackAnalysis
+import com.music.astrotune.playback.smart.TransitionPlan
 import com.music.astrotune.playback.smart.TransitionStyle
-import com.music.astrotune.playback.smart.TransitionTrackInfo
 import com.music.astrotune.playback.smart.echoTailSeconds
-import com.music.astrotune.playback.smart.planTransition
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.round
 import kotlin.math.roundToInt
@@ -124,8 +135,7 @@ class CrossfadeController(
      * Stored Automix analysis for a media item, or an empty [TrackAnalysis]
      * when there is none yet. This is the seam Phase 1's DSP analyzer plugs
      * into: until analysis finishes, a track reads as "no evidence", which
-     * [planTransition] answers with the same fixed-length crossfade this
-     * class always ran before Automix existed.
+     * [MixPlanner] answers with a plain crossfade at the end of the track.
      */
     private val analysisFor: (MediaItem) -> TrackAnalysis = { TrackAnalysis() },
     /**
@@ -143,7 +153,7 @@ class CrossfadeController(
      * The low-pass and high-pass riding each side of a transition. This is what
      * makes a plan's
      * [com.music.astrotune.playback.smart.TransitionPlan.transitionStyle] audible
-     * rather than advisory: see [rideFilters]. Defaults to
+     * rather than advisory: see [rideLanes]. Defaults to
      * [TransitionFilters.None], which renders every style as the plain
      * equal-power blend this class ran before.
      */
@@ -170,6 +180,8 @@ class CrossfadeController(
      * a later gapless boundary without waiting on the service.
      */
     private val onArmIncoming: (MediaItem, String?) -> Unit = { _, _ -> },
+    /** The armed incoming item, only when AutoMix owns the overlap. */
+    private val onArmAutoMixIncoming: (MediaItem) -> Unit = {},
     /**
      * A smooth headroom trim for both players while two tracks overlap:
      * `1 / sqrt(incomingGain + outgoingGain)`, 1 otherwise.
@@ -194,6 +206,18 @@ class CrossfadeController(
     private val versionSwapActive: () -> Boolean = { false },
     /** Invoked after [finish] has completed cleanup and returned to IDLE. */
     private val onSettled: () -> Unit = {},
+    /**
+     * Whether the incoming track's audio is ready to blend into, as one more
+     * condition on showing the Automix window on the seek bar. Only marks the
+     * window; arming the transition never waits on it.
+     */
+    private val nextStreamReady: (MediaItem) -> Boolean = { true },
+    /**
+     * A three-band waveform of a stretch of a media item — its duration in ms,
+     * then the span in seconds and how many bins — for the mix popup, or null
+     * when its audio cannot be read. Blocking; called off the main thread.
+     */
+    private val mixWaveform: (MediaItem, Long, Double, Double, Int) -> MixWaveform.Bands? = { _, _, _, _, _ -> null },
 ) {
 
     private enum class Phase {
@@ -334,122 +358,92 @@ class CrossfadeController(
     private var rampStep = 0
 
     /**
-     * The style-specific half of the plan in flight — everything [rideFilters]
-     * needs and nothing else. Fixed when the transition begins, because a plan
-     * is recomputed every tick and a bass swap that moved to a different beat
-     * halfway through the blend would be heard as the low end flapping.
+     * The style the blend in flight is rendered with — see [rideLanes]. Fixed
+     * when the transition begins, because a plan is recomputed every tick and a
+     * bass swap that moved halfway through the blend would be heard as the low
+     * end flapping.
      */
-    private var render = Render()
+    private var lanes = Lanes()
 
     /**
-     * The style fields of a [com.music.astrotune.playback.smart.TransitionPlan],
-     * separated out so the standard (non-Smart) path can pass defaults without
-     * constructing a plan it never made.
-     *
-     * Every fraction the ride reads is resolved here, once per transition,
-     * rather than on each 30ms fade tick. With [advanced] off they come out as
-     * the classic constants; with it on and a trusted grid, each is moved onto
-     * the nearest beat or bar of the overlap, so the bass swap, the filters
-     * opening and the echo all land where a DJ would put them.
+     * Whether the incoming player has been started. False only through the
+     * first part of a blend whose style brings the incoming song in later
+     * ([MixStyle.inStartsAt]): an echo out lets the outgoing track ring into
+     * its echo before the next song's downbeat.
      */
-    private class Render(
-        val style: TransitionStyle = TransitionStyle.EQUAL_POWER,
-        val bassSwap: Boolean = false,
-        bassSwapFraction: Double = 0.7,
-        val filterSweep: Double = 0.0,
-        val filterVariant: FilterTransitionVariant = FilterTransitionVariant.SWEEP,
-        val vocalOverlap: Double = 0.0,
-        /** Advanced Automix: DJ fader curves, moves on the beat, phase lock, tempo ease-back. */
+    private var incomingStarted = true
+
+    /** The Automix plan the transition in flight was armed from, for the mix popup; null for a standard fade. */
+    private var planInFlight: TransitionPlan? = null
+
+    /** The last reason logged for the seek bar's Automix marker showing or not, so it logs on change. */
+    private var lastMarkerVerdict = ""
+
+    /** Decoding the mix popup's waveforms for the blend in flight. */
+    private var mixViewJob: Job? = null
+
+    /**
+     * One [MixStyle] as the blend plays it: every lane read straight off the
+     * style, so the phone mixes a pair exactly as the desktop player does.
+     * The standard (non-Automix) crossfade is the plain equal-power style.
+     */
+    private class Lanes(
+        val style: MixStyle = MixStyles[MixStyleId.CROSSFADE],
+        /** Automix: the blend runs on outgoing time, the incoming side stretched onto it. */
         val advanced: Boolean = false,
-        /** The overlap's length in outgoing beats; 0 when the grid is not trusted. */
-        beats: Double = 0.0,
-        lockPhase: Boolean = false,
-        /** The plan's echo time; 0 for no echo out. */
+        /** The echo's delay; 0 for no echo. */
         echoSeconds: Double = 0.0,
     ) {
-        private val grid = if (advanced && beats >= 2.0) beats else 0.0
-        val clash = vocalOverlap.coerceIn(0.0, 1.0)
-
-        /** Echo the outgoing track out rather than fading or filtering it away. Needs the grid it repeats on. */
-        val echo = grid > 0 && echoSeconds > 0.0
+        val echo = style.echoes && echoSeconds > 0.0
         val echoSecondsF = echoSeconds.toFloat()
 
-        /** How long the repeats ring after the dry signal goes, in ms. */
+        /** How long the repeats ring after the send closes, in ms. */
         val echoTailMs = (echoTailSeconds(echoSeconds) * 1000).toFloat()
 
+        /** Where the echo send closes again; the repeats ring on from there. */
+        val echoEndsAt = (style.echoEndsAt ?: 1.0).toFloat()
+
+        /**
+         * Where the echo stage is first engaged: the key the send starts rising
+         * from. Before it the stage is left alone, not a sample touched.
+         */
+        val echoFrom = style.out[MixLane.ECHO]?.let { keys ->
+            val rise = keys.indexOfFirst { it.value > 0.0 }
+            if (rise > 0) keys[rise - 1].at else keys.firstOrNull()?.at ?: 0.0
+        }?.toFloat() ?: 1f
+
         /** Hold the two beats in phase by nudging the incoming track's speed. */
-        val phaseLock = advanced && lockPhase
+        val phaseLock = advanced && style.beatMatched
 
-        val swapAt = onBeat(bassSwapFraction.coerceIn(0.05, 0.95))
+        /** Where in the blend the incoming player starts. */
+        val inStartAt = style.inStartsAt.toFloat().coerceIn(0f, 0.9f)
 
-        /** The low end changes hands over half a beat that ends on [swapAt]; classically, centred on it. */
-        val swapWidth = if (grid > 0) SWAP_BEATS / grid else 2 * BASS_SWAP_WIDTH
-        val swapFrom = if (grid > 0) swapAt - swapWidth else swapAt - BASS_SWAP_WIDTH
-        val entryOpenBy = onBar(
-            when (filterVariant) {
-                FilterTransitionVariant.SWEEP -> ENTRY_OPEN_BY
-                FilterTransitionVariant.BASS_HANDOFF -> 0.38
-                FilterTransitionVariant.ECHO_RIDE -> 0.52
-            },
-        )
-        val vocalEntryOpenBy = onBar(entryOpenBy + (VOCAL_SAFE_ENTRY_OPEN_BY - entryOpenBy) * clash)
-        val blendEntryOpenBy = onBar(BLEND_ENTRY_OPEN_BY + (BLEND_ENTRY_CLASH_OPEN_BY - BLEND_ENTRY_OPEN_BY) * clash)
-        val blendExitFrom = onBar(BLEND_EXIT_FROM + (BLEND_EXIT_CLASH_FROM - BLEND_EXIT_FROM) * clash)
-        val filterSwapAt = onBar(
-            when (filterVariant) {
-                FilterTransitionVariant.SWEEP -> FILTER_BASS_SWAP_AT
-                FilterTransitionVariant.BASS_HANDOFF -> 0.43
-                FilterTransitionVariant.ECHO_RIDE -> 0.58
-            },
-        )
-        val filterSwapAtF = filterSwapAt.toFloat()
-
+        /** Where the bass changes hands, for the mix view; -1 when it doesn't. */
+        val bassSwapAt = style.bassSwapAt?.toFloat() ?: -1f
 
         /**
-         * Where the dry outgoing signal is killed and only its echo goes on:
-         * the filter ride's bass handover. The send opens
-         * across the beat before it, so what repeats is that one beat — the
-         * DJ move of hitting echo on the last beat and pulling the fader.
+         * Where the session moves to the incoming track: where it takes the
+         * bass, or the midpoint, and never before it has started playing.
          */
-        val echoAt = onBar(FILTER_ECHO_AT)
-        val echoFrom = if (grid > 0) echoAt - 1.0 / grid else echoAt
-        val echoKill = if (grid > 0) ECHO_KILL_BEATS / grid else 0.0
+        val handoffAt = maxOf(style.bassSwapAt?.toFloat() ?: HANDOFF_AT, inStartAt + HANDOFF_AFTER_START)
 
-        /**
-         * How much of the DJ fader curve a blend keeps: all of it for two tracks
-         * that don't sing over each other, none — plain equal power — for a
-         * head-on vocal collision, where both faders up would only be louder.
-         */
-        val holdFaders = (1.0 - clash).toFloat()
-        val swapAtF = swapAt.toFloat()
+        fun value(outgoing: Boolean, lane: MixLane, x: Float): Float =
+            MixStyles.value(style, outgoing, lane, x.toDouble()).toFloat()
 
-        /**
-         * Where the session moves to the incoming track. Advanced: when it
-         * actually takes over — the bass swap in a blend.
-         */
-        val handoffAt = when {
-            !advanced -> HANDOFF_AT
-            style == TransitionStyle.DJ_BLEND && bassSwap -> swapAtF
-            style == TransitionStyle.DJ_FILTER && filterVariant == FilterTransitionVariant.BASS_HANDOFF -> filterSwapAtF
-            else -> HANDOFF_AT
-        }
-
-        private fun onBeat(fraction: Double): Double =
-            if (grid > 0) (round(fraction * grid) / grid).coerceIn(1.0 / grid, 1.0 - 1.0 / grid) else fraction
-
-        private fun onBar(fraction: Double): Double =
-            if (grid >= 8.0) {
-                (round(fraction * grid / 4.0) * 4.0 / grid).coerceIn(4.0 / grid, 1.0 - 4.0 / grid)
-            } else {
-                onBeat(fraction)
-            }
+        fun gain(outgoing: Boolean, x: Float): Float = value(outgoing, MixLane.GAIN, x.coerceIn(0f, 1f)).coerceIn(0f, 1f)
     }
+
+    private fun lanesFor(plan: TransitionPlan) = Lanes(
+        style = MixStyleId.of(plan.mixStyle)?.let { MixStyles[it] } ?: MixStyles[MixStyleId.CROSSFADE],
+        advanced = true,
+        echoSeconds = plan.echoSeconds,
+    )
 
     private var fadeStartedAt = 0L
 
     /**
      * Both tracks' analyses as the blend began, for the beat the scrubber
-     * glows on — see [publishBlend]. Fixed at the start, like [render], so a
+     * glows on — see [publishBlend]. Fixed at the start, like [lanes], so a
      * refining pass landing mid-blend cannot move the grid under the glow.
      */
     private var outgoingAnalysis = TrackAnalysis()
@@ -494,6 +488,13 @@ class CrossfadeController(
 
     /** Dedupes the per-tick plan log down to one line per distinct verdict. */
     private var lastPlanVerdict = ""
+
+    /**
+     * Where the listener last seeked to, as (media id, seconds): a seek that
+     * leaves too little of the song, or lands just before its mix, joins
+     * gapless instead of rushing a blend. Dropped once another song plays.
+     */
+    private var seekTarget: Pair<String, Double>? = null
 
     // ---- Phase lock (Advanced Automix) --------------------------------------
 
@@ -611,6 +612,75 @@ class CrossfadeController(
     fun msSinceTransition(): Long? =
         settledAt.takeIf { it != 0L }?.let { SystemClock.elapsedRealtime() - it }
 
+    private var visualGeneration: Long? = null
+    private var visualQueue: List<MediaItem> = emptyList()
+    private var visualCurrentIndex = C.INDEX_UNSET
+    private val visualDeckErrors = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) = cancelAutoMixVisual()
+    }
+
+    fun cancelAutoMixVisual() = AutoMixVisualFeed.cancel(visualGeneration)
+
+    private fun armAutoMixVisual(out: ExoPlayer, into: ExoPlayer, nextIndex: Int, items: List<MediaItem>) {
+        fun trackAt(index: Int): AutoMixVisualTrack? {
+            val item = items.getOrNull(index) ?: return null
+            val entryId = item.queueEntryId
+            val ordinal = (0 until index).count {
+                val prior = items[it]
+                prior.mediaId == item.mediaId && prior.queueEntryId == entryId
+            }
+            return AutoMixVisualTrack(
+                QueueEntryIdentity(item.mediaId, entryId, ordinal),
+                index,
+                item.mediaMetadata.artworkUri?.toString(),
+            )
+        }
+        val from = trackAt(out.currentMediaItemIndex) ?: return
+        val to = trackAt(nextIndex) ?: return
+        visualQueue = items
+        visualCurrentIndex = from.armedIndex
+        visualGeneration = AutoMixVisualFeed.arm(from, to)
+        out.addListener(visualDeckErrors)
+        into.addListener(visualDeckErrors)
+    }
+
+    private fun clearAutoMixVisual() {
+        if (visualGeneration == null) return
+        cancelAutoMixVisual()
+        outgoing?.removeListener(visualDeckErrors)
+        incoming?.removeListener(visualDeckErrors)
+        visualGeneration = null
+        visualQueue = emptyList()
+        visualCurrentIndex = C.INDEX_UNSET
+    }
+
+    // MediaMetadata.equals does not compare the contents of extras.
+    private fun sameVisualQueueItem(expected: MediaItem, actual: MediaItem?): Boolean =
+        actual != null && expected == actual && expected.queueEntryId == actual.queueEntryId &&
+            expected.queueTier == actual.queueTier
+
+    /**
+     * Raw playlist mutations can bypass the session wrapper. Allow the controller's pure
+     * append reconciliation and the service's post-handoff history trim/rotation, but
+     * not a replaced or reordered snapshot. Accepted user edits use the intent hook.
+     */
+    fun checkAutoMixVisualTimeline(player: ExoPlayer) {
+        val visual = AutoMixVisualFeed.pending(visualGeneration) ?: return
+        val index = player.currentMediaItemIndex
+        val trim = visualCurrentIndex - index
+        val retained = visualQueue.size - trim
+        if (index !in 0 until player.mediaItemCount || trim < 0 || (!handedOff && trim != 0) ||
+            retained > player.mediaItemCount || (0 until retained).any {
+                !sameVisualQueueItem(visualQueue[it + trim], player.getMediaItemAt(it))
+            } || (!handedOff && player.nextMediaItemIndex != visual.incoming.armedIndex)
+        ) {
+            cancelAutoMixVisual()
+        } else {
+            visualQueue = (0 until player.mediaItemCount).map(player::getMediaItemAt)
+            visualCurrentIndex = index
+        }
+    }
+
     private val listener = object : Player.Listener {
         override fun onPositionDiscontinuity(
             oldPosition: Player.PositionInfo,
@@ -620,19 +690,30 @@ class CrossfadeController(
             // The listener moving the playhead is something no half-finished
             // crossfade should survive. Nothing this class does registers here
             // any more: the handoff is a role swap, not a seek.
-            if (reason == Player.DISCONTINUITY_REASON_SEEK) bail()
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                bail()
+                val id = newPosition.mediaItem?.mediaId
+                seekTarget = id?.let { it to newPosition.positionMs / 1000.0 }
+            }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // Something replaced the queue out from under the fade — a new
+            // album, a new search result — or the user seeked, so the tail
+            // still playing is a leftover of a session that no longer exists.
+            // This does *not* fire when AutoPlay appends to the end, since the
+            // playing item doesn't change: extending the queue mid-fade is
+            // harmless and shouldn't cost the listener the blend.
+            if (shouldBailOnTransition(reason)) {
+                bail()
+                return
+            }
             when (reason) {
-                // Something replaced the queue out from under the fade — a new
-                // album, a new search result — so the tail still playing is a
-                // leftover of a session that no longer exists. Note that this
-                // does *not* fire when AutoPlay appends to the end, since the
-                // playing item doesn't change: extending the queue mid-fade is
-                // harmless and shouldn't cost the listener the blend.
-                Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED -> bail()
-                Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> bail()
+                Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> {
+                    cancelAutoMixVisual()
+                    ranOutBeforeHandoff()
+                }
+                Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> cancelAutoMixVisual()
             }
         }
 
@@ -662,6 +743,34 @@ class CrossfadeController(
     }
 
     /**
+     * The session player ran off the end of its track, unheld, before the
+     * handoff took it off that track — so it is now playing the song this
+     * transition was bringing in, from its first note, on the outgoing side.
+     *
+     * Still arming, that copy is simply the next track arriving the plain
+     * way, but on a sink the arming ride had left low-passed for the blend,
+     * and [driveArming] would go on to wait for the *new* song to reach the
+     * old one's mix-out point and blend it into itself. So the transition is
+     * dropped and the queue moves on as it would have. Mid-blend, the incoming
+     * player already has the song at its cue: that is the handoff, late, and
+     * the copy on the outgoing side is silenced as [ranOn] does.
+     */
+    private fun ranOutBeforeHandoff() {
+        if (handedOff) return
+        when (phase) {
+            Phase.ARMING -> bail()
+            Phase.FADING -> {
+                val out = outgoing ?: return bail()
+                val into = incoming ?: return bail()
+                Log.d(TAG, "outgoing ran on into the next track before the handoff")
+                out.volume = 0f
+                handOff(out, into)
+            }
+            else -> Unit
+        }
+    }
+
+    /**
      * Keeps [listener] on whichever player is the session.
      *
      * It has to move rather than sit on both: arming loads a whole queue onto
@@ -669,7 +778,7 @@ class CrossfadeController(
      * attached there would read that as the queue being replaced out from under
      * the very transition it is setting up.
      */
-    private fun listenTo(target: ExoPlayer) {
+    internal fun listenTo(target: ExoPlayer) {
         if (listeningTo === target) return
         listeningTo?.removeListener(listener)
         target.addListener(listener)
@@ -696,6 +805,7 @@ class CrossfadeController(
     }
 
     fun release() {
+        clearAutoMixVisual()
         tickerJob?.cancel()
         tickerJob = null
         endEase(clickless = false)
@@ -705,6 +815,8 @@ class CrossfadeController(
         active().volume = 1f
         AppSettings.smartMixInProgress.value = false
         AppSettings.smartMixBlend.value = null
+        clearMixView()
+        AppSettings.smartMixPreview.value = null
         filters.open()
         filters.parkEchoes()
         onBlendHeadroom(1f)
@@ -727,12 +839,14 @@ class CrossfadeController(
      * player this class has finished with.
      */
     fun onSkipRequested() {
+        cancelAutoMixVisual()
         if (phase != Phase.IDLE) bail()
     }
 
     // ---- Ticker -------------------------------------------------------------
 
     private fun tick() {
+        if (visualGeneration != null && !AppSettings.smartFadeEnabled.value) cancelAutoMixVisual()
         // A pause has to take the other player with it, or one half of the blend
         // carries on alone over a stopped one. Mirrored every tick rather than
         // handled as an event, so audio focus loss, the sleep timer and the
@@ -743,7 +857,7 @@ class CrossfadeController(
             if (handedOff) {
                 outgoing?.playWhenReady = incoming?.playWhenReady ?: true
             } else {
-                outgoing?.playWhenReady?.let { incoming?.playWhenReady = it }
+                if (incomingStarted) outgoing?.playWhenReady?.let { incoming?.playWhenReady = it }
             }
         }
 
@@ -755,6 +869,8 @@ class CrossfadeController(
         // analysed kept showing the *departing* track's "analysed" until
         // ticking resumed.
         publishAnalysisState()
+        publishAutomixDetail()
+        expireMixPreview()
 
         if (easing != null && phase == Phase.IDLE) driveEase()
 
@@ -776,14 +892,74 @@ class CrossfadeController(
     private fun considerAutoTransition() {
         val player = active()
         // Paused or buffering: the transition is no nearer, and a hold already
-        // in place is still exactly as right as it was.
-        if (!player.isPlaying) return
+        // in place is still exactly as right as it was. The seek bar's marker
+        // is the exception — see [refreshMarkerWhilePaused].
+        if (!player.isPlaying) {
+            refreshMarkerWhilePaused(player)
+            return
+        }
         holdWanted = false
         planAutoTransition(player)
         if (!holdWanted && phase == Phase.IDLE) releaseHold()
     }
 
+    /**
+     * Nothing is blended while this holds: in a party every member would start the next
+     * track at a moment of their own, and under Karaoke the cut runs on one deck only. Each
+     * side ends as a straight cut; the user's mix settings are left as they are.
+     */
+    private fun mixingHeld(): Boolean =
+        ListenTogether.state.value.inParty || AppSettings.karaokeEnabled.value
+
+    /**
+     * Puts the Automix window on the seek bar for a track that is not playing.
+     *
+     * The marker comes out of the same plan that arms a transition, and that
+     * plan only ran while playing — so a paused track never got one: a song
+     * restored paused when the app opens, or paused before its first tick
+     * planned, showed a bare bar with both tracks analysed. This plans for the
+     * marker alone, at most once a [PAUSED_MARKER_STEP_MS]; nothing is armed
+     * or held, and anything that would clear the marker while
+     * playing is left for the playing path to decide.
+     */
+    private fun refreshMarkerWhilePaused(player: ExoPlayer) {
+        if (!AppSettings.smartFadeEnabled.value) return
+        val now = SystemClock.elapsedRealtime()
+        // The mix popup reads the same plan, and someone looking at it is
+        // waiting on the next answer rather than glancing at a marker.
+        val step = if (AppSettings.mixViewOpen.value) IDLE_STEP_MS else PAUSED_MARKER_STEP_MS
+        if (now - pausedMarkerAt < step) return
+        pausedMarkerAt = now
+        if (versionSwapActive() || mixingHeld()) return
+        if (!player.hasNextMediaItem() || player.repeatMode == Player.REPEAT_MODE_ONE) return
+        // A queue restored paused is not prepared yet, so the player has no
+        // duration until play: the runtime the item was queued with stands in,
+        // then the analysed one.
+        val item = player.currentMediaItem ?: return
+        val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+            ?: queuedDurationMs(item).takeIf { it > 0L }
+            ?: (analysisFor(item).duration * 1000).roundToLong().takeIf { it > 0L }
+            ?: return
+        considerSmartTransition(duration, markerOnly = true)
+    }
+
+    private var pausedMarkerAt = 0L
+
+    /**
+     * Where the next transition out of a track starts, in media ms, as the
+     * last idle tick planned it — or null when that track has no crossfade or
+     * Automix transition coming and simply runs to its end.
+     *
+     * Read by [DirectSourceGate]'s window, which opens the next track's
+     * resolve a fixed time before the blend rather than before the file end.
+     */
+    fun plannedTransitionFor(mediaId: String): Long? =
+        plannedTransition?.takeIf { it.first == mediaId }?.second
+
+    private var plannedTransition: Pair<String, Long>? = null
+
     private fun planAutoTransition(player: ExoPlayer) {
+        plannedTransition = null
         // Not while a version swap owns the standby player — see
         // [versionSwapActive]. Nothing to clean up on the way out unlike the
         // party case below: a version swap is a between-tracks affair on the
@@ -804,13 +980,19 @@ class CrossfadeController(
         // but a request made a tick before the party started would otherwise
         // run to completion: a whole-track decode and two model passes, spent
         // on a transition that cannot happen.
-        if (ListenTogether.state.value.inParty) {
+        if (mixingHeld()) {
             // Left behind by the last pair planned before the party started.
             // The marker describes a transition that is no longer going to
             // happen, and the flag a mix that is no longer running; both would
             // otherwise sit on screen for as long as the party lasts.
             AppSettings.smartTransitionWindow.value = null
             AppSettings.smartMixInProgress.value = false
+            return
+        }
+        // Bit-perfect output carries one stream to the DAC, unchanged. A blend
+        // needs two, with gain on both, so the queue plays gapless instead.
+        if (BitPerfectOutput.status.value.active) {
+            AppSettings.smartTransitionWindow.value = null
             return
         }
         // Nothing to transition *into*, so any analysis state left over from the
@@ -857,9 +1039,13 @@ class CrossfadeController(
         }
 
         if (configuredFadeMs() <= 0L) return
+        // Repeat-all over a one-item queue resolves "next" to the current item:
+        // blending it would be the same recording played against itself.
+        if (isSelfTransition(player.currentMediaItemIndex, player.nextMediaItemIndex)) return
         val fade = fadeFor(duration)
         if (fade <= 0L) return
 
+        player.currentMediaItem?.mediaId?.let { plannedTransition = it to duration - fade }
         val remaining = duration - player.currentPosition
         if (SleepTimer.afterTrack.value) {
             // The sleep timer is due when this track ends. There is no next
@@ -891,14 +1077,16 @@ class CrossfadeController(
      * — see [driveLap], which applies both at the handoff — and the style the
      * blend is rendered in
      * ([com.music.astrotune.playback.smart.TransitionPlan.transitionStyle]),
-     * which [rideFilters] turns into a filter ride or a bass swap over the same
-     * equal-power gain curve.
+     * which [rideLanes] plays lane by lane: the faders, the EQ, the filters
+     * and the echo, exactly as the style's keyframes lay them out.
      */
-    private fun considerSmartTransition(duration: Long) {
+    private fun considerSmartTransition(duration: Long, markerOnly: Boolean = false) {
         val player = active()
         val currentItem = player.currentMediaItem ?: return
         val nextIndex = player.nextMediaItemIndex
         if (nextIndex == C.INDEX_UNSET) return
+        // One-item repeat-all: "next" is the song already playing, never a pair.
+        if (isSelfTransition(player.currentMediaItemIndex, nextIndex)) return
         val nextItem = player.getMediaItemAt(nextIndex)
         // Even a manual catalogue match is still video-origin. AutoMix's
         // analysis and cueing are deliberately never applied to either side
@@ -910,44 +1098,39 @@ class CrossfadeController(
         }
         val nextDuration = nextItemDurationMs(nextIndex, nextItem)
 
+        // Even for the marker alone: a stored analysis is only loaded off disk
+        // by asking for it, and without that a paused track plans blind.
         requestAnalysisAround(player, duration)
 
-        // Only used before analysis lands, or when the evidence is too weak
-        // for more than a plain fade (see [TransitionTier.PLAIN_CROSSFADE]):
-        // once real analysis is available, [planTransition] sizes the overlap
-        // itself from tempo and structure and ignores this entirely. Honours
-        // the manual slider if the listener also set one, so the two settings
-        // don't fight; falls back to a fixed length when it's at "Off".
-        val fallbackSeconds = configuredFadeMs().takeIf { it > 0L }
-            ?.div(1000.0)
-            ?: DEFAULT_SMART_FALLBACK_SECONDS
 
         // Resolved once and reused: [analysisFor] was being called five separate
         // times per tick below, and the answer cannot change mid-tick.
         val currentAnalysis = analysisFor(currentItem)
         val nextAnalysis = analysisFor(nextItem)
         val analysisState = AppSettings.smartAnalysis.value
-        // The DJ planner is Automix now; there is no separate mode switch.
         val advanced = true
 
-        val plan = planTransition(
-            analysis = currentAnalysis,
-            nextAnalysis = nextAnalysis,
-            currentTrack = currentItem.toTransitionInfo(duration),
-            nextTrack = nextItem.toTransitionInfo(nextDuration),
-            currentTime = player.currentPosition / 1000.0,
-            duration = duration / 1000.0,
-            fadeSeconds = fallbackSeconds,
-            mode = CrossfadeMode.SMART,
-            advanced = advanced,
+        val currentSec = player.currentPosition / 1000.0
+        val input = MixPlanInput(
+            out = currentAnalysis,
+            into = nextAnalysis,
+            outId = currentItem.mediaId,
+            inId = nextItem.mediaId,
+            outDurationSec = duration / 1000.0,
+            inDurationSec = nextDuration / 1000.0,
+            earliestOutSec = currentSec + PLAN_LEAD_SEC,
+            maxBars = AUTOMIX_MAX_BARS,
         )
+        val natural = MixPlanner.plan(input)
+        val seam = seamReason(currentItem, nextItem, duration / 1000.0, natural.mixOutSec)
+        val mix = if (seam != null) MixPlanner.plan(input.copy(seamReason = seam)) else natural
+        val plan = MixPlanner.toTransitionPlan(mix)
         // One line per distinct verdict rather than one per 250ms tick, so the
         // log says what the planner decided for this pair without burying it.
-        val verdict = "${plan.reason}|${plan.transitionStyle}|fade=${plan.fadeMs}" +
+        val verdict = "${plan.mixStyle}|${plan.transitionStyle}|fade=${plan.fadeMs}" +
+            "|out=${"%.2f".format(Locale.ROOT, plan.transitionStart)}" +
             "|cue=${plan.incomingCueTime}|rate=${plan.incomingPlaybackRate}" +
-            "|vocalOverlap=${"%.2f".format(Locale.ROOT, plan.vocalOverlap)}" +
-            "|advanced=$advanced|lock=${plan.phaseLock}|variant=${plan.filterVariant}|echo=${plan.echoSeconds}" +
-            "|blocked=${plan.blocked}|policy=${plan.policyReasons.joinToString(",")}"
+            "|bars=${plan.transitionBeats / 4}|policy=${plan.policyReasons.joinToString(",")}"
         if (verdict != lastPlanVerdict) {
             lastPlanVerdict = verdict
             Log.d(
@@ -957,6 +1140,10 @@ class CrossfadeController(
                     "conf=${currentAnalysis.beatConfidence}/${nextAnalysis.beatConfidence}",
             )
         }
+
+        lastSmartPlan = plan
+        lastSmartPlanStartMs = (plan.transitionStart * 1000).roundToLong()
+        publishMixPreview(currentItem, nextItem, duration, nextDuration, currentAnalysis, nextAnalysis, analysisState, plan, advanced)
 
         // Gated on *both* tracks being measured, not on the plan alone. Until
         // then the planner is still sizing the overlap from a fallback that
@@ -985,11 +1172,28 @@ class CrossfadeController(
         // window that was already correct. Since the incoming track is now
         // routinely analysed from its opening long before it plays, that was
         // most of the time the marker was missing.
-        val markable = !plan.blocked &&
-            plan.markerVisible &&
+        val markable = plan.markerVisible &&
             duration > 0L &&
             analysisState.current == TrackAnalysisState.ANALYSED &&
-            analysisState.next in MEASURED_ENOUGH_TO_ENTER_ON
+            analysisState.next in MEASURED_ENOUGH_TO_ENTER_ON &&
+            // Last, because it is the only one that can read the cache.
+            nextStreamReady(nextItem)
+        val markerVerdict = when {
+            markable -> "shown"
+            !plan.markerVisible -> "hidden: plan has no marker (${plan.reason})"
+            duration <= 0L -> "hidden: no duration"
+            analysisState.current != TrackAnalysisState.ANALYSED -> "hidden: current is ${analysisState.current}"
+            analysisState.next !in MEASURED_ENOUGH_TO_ENTER_ON -> "hidden: next is ${analysisState.next}"
+            else -> "hidden: next stream not ready"
+        }
+        if (markerVerdict != lastMarkerVerdict) {
+            lastMarkerVerdict = markerVerdict
+            Log.d(
+                TAG,
+                "marker ${currentItem.mediaId} \"${currentItem.mediaMetadata.title}\" -> " +
+                    "${nextItem.mediaId} \"${nextItem.mediaMetadata.title}\": $markerVerdict",
+            )
+        }
         AppSettings.smartTransitionWindow.value = if (markable) {
             TransitionWindow(
                 start = (plan.transitionStart * 1000.0 / duration).toFloat().coerceIn(0f, 1f),
@@ -999,13 +1203,21 @@ class CrossfadeController(
             null
         }
 
-        if (plan.blocked) return
+        if (markerOnly) return
 
         val fade = plan.fadeMs
         if (fade <= 0L) return
 
         val transitionStartMs = (plan.transitionStart * 1000).roundToLong()
+        plannedTransition = currentItem.mediaId to transitionStartMs
         val remaining = transitionStartMs - player.currentPosition
+        if (remaining <= MIX_PREFETCH_MS && currentAnalysis.isUsable && nextAnalysis.isUsable) {
+            prefetchMixWaves(
+                currentItem, nextItem, duration, nextDuration,
+                plan.transitionStart, plan.transitionEnd, plan.incomingCueTime,
+                plan.incomingPlaybackRate / plan.outgoingPlaybackRate.coerceAtLeast(0.01),
+            )
+        }
         if (SleepTimer.afterTrack.value) {
             // Automix would start blending into the next track here; the sleep
             // timer means there is no next track, so run the same fade-out
@@ -1035,19 +1247,35 @@ class CrossfadeController(
             playbackRate = plan.incomingPlaybackRate,
             outgoingRate = plan.outgoingPlaybackRate,
             beatMs = beatMs,
-            renderStyle = Render(
-                style = plan.transitionStyle,
-                bassSwap = plan.bassSwap,
-                bassSwapFraction = plan.bassSwapFraction,
-                filterSweep = plan.filterSweep,
-                filterVariant = plan.filterVariant,
-                vocalOverlap = plan.vocalOverlap,
-                advanced = advanced,
-                beats = if (plan.beatSeconds > 0) plan.fadeSeconds / plan.beatSeconds else 0.0,
-                lockPhase = plan.phaseLock,
-                echoSeconds = plan.echoSeconds,
-            ),
+            style = lanesFor(plan),
+            plan = plan,
         )
+    }
+
+    /**
+     * Why the coming join has to be gapless whatever the analysis says, or
+     * null: two songs in a row from one album (unless the listener mixes those
+     * too), or a seek that left too little of the song or landed just before
+     * its mix.
+     */
+    private fun seamReason(current: MediaItem, next: MediaItem, durationSec: Double, mixOutSec: Double): String? {
+        if (!AppSettings.automixSameAlbum.value && sameAlbum(current, next)) {
+            return "same album: gapless, as the album runs"
+        }
+        val (id, sec) = seekTarget ?: return null
+        if (id != current.mediaId) return null
+        if (durationSec > 0 && durationSec - sec < SEEK_TOO_LATE_SEC) return "seeked too near the end: gapless"
+        if (sec < mixOutSec && mixOutSec < sec + SEEK_GUARD_SEC - 1e-6) return "seeked just before the mix: gapless"
+        return null
+    }
+
+    private fun sameAlbum(a: MediaItem, b: MediaItem): Boolean {
+        val albumA = a.mediaMetadata.albumTitle?.toString()?.trim().orEmpty()
+        val albumB = b.mediaMetadata.albumTitle?.toString()?.trim().orEmpty()
+        if (albumA.isEmpty() || !albumA.equals(albumB, ignoreCase = true)) return false
+        val artistA = (a.mediaMetadata.albumArtist ?: a.mediaMetadata.artist)?.toString()?.trim().orEmpty()
+        val artistB = (b.mediaMetadata.albumArtist ?: b.mediaMetadata.artist)?.toString()?.trim().orEmpty()
+        return artistA.equals(artistB, ignoreCase = true)
     }
 
     /**
@@ -1163,14 +1391,6 @@ class CrossfadeController(
         return if (seconds > 0) seconds * 1000L else 0L
     }
 
-    /** BitChord doesn't carry album metadata on [MediaMetadata] yet, so [TransitionTrackInfo.album] stays blank. */
-    private fun MediaItem.toTransitionInfo(durationMs: Long) = TransitionTrackInfo(
-        id = mediaId,
-        durationMs = durationMs,
-        title = mediaMetadata.title?.toString().orEmpty(),
-        artist = mediaMetadata.artist?.toString().orEmpty(),
-    )
-
     /**
      * Loads the standby player with the queue, positioned on the incoming track
      * at the plan's cue point, and leaves it buffering there silently.
@@ -1194,7 +1414,8 @@ class CrossfadeController(
         playbackRate: Double = 1.0,
         outgoingRate: Double = 1.0,
         beatMs: Long = 0L,
-        renderStyle: Render = Render(),
+        style: Lanes = Lanes(),
+        plan: TransitionPlan? = null,
     ): Boolean {
         val out = active()
         val into = standby()
@@ -1215,7 +1436,9 @@ class CrossfadeController(
         rampStepMs = beatMs
         rampStartMs = endMs - fade - rampSteps * beatMs
         rampStep = 0
-        render = renderStyle
+        lanes = style
+        incomingStarted = true
+        planInFlight = plan
         armDeadline = SystemClock.elapsedRealtime() + ARM_TIMEOUT_MS + rampSteps * beatMs
         handedOff = false
         outgoing = out
@@ -1223,23 +1446,24 @@ class CrossfadeController(
         outgoingItemIndex = out.currentMediaItemIndex
 
         val t0 = SystemClock.elapsedRealtimeNanos()
-        val items = (0 until out.mediaItemCount).map { out.getMediaItemAt(it) }
-        val copyDurationUs = (SystemClock.elapsedRealtimeNanos() - t0) / 1000L
-        queuedItemCount = items.size
-        val perTrackUs = if (items.isNotEmpty()) copyDurationUs.toDouble() / items.size else 0.0
+        val reused = StandbyQueueTransfer.prepare(out, into, nextIndex, incomingCueTimeMs)
+        val transferDurationUs = (SystemClock.elapsedRealtimeNanos() - t0) / 1000L
+        queuedItemCount = out.mediaItemCount
         Log.d(
             TAG,
-            "begin() queue copy: ${items.size} tracks in ${copyDurationUs}µs (${String.format(java.util.Locale.US, "%.2f", perTrackUs)}µs/track)",
+            if (reused) {
+                "begin() standby queue reused: ${out.mediaItemCount} tracks in ${transferDurationUs}µs"
+            } else {
+                "begin() queue transfer: ${out.mediaItemCount} tracks in ${transferDurationUs}µs"
+            },
         )
 
         Log.d(
             TAG,
             "arm ${if (smart) "smart" else "standard"} fade=${fade}ms end=${endMs}ms " +
                 "cue=${incomingCueTimeMs}ms rate=$incomingPlaybackRate at=${out.currentPosition}ms " +
-                "style=${render.style} bassSwap=${render.bassSwap}@${render.swapAt} " +
-                "advanced=${render.advanced} lock=${render.phaseLock} handoff=${render.handoffAt} " +
-                "echo=${if (render.echo) "${render.echoSecondsF}s@${render.echoAt}" else "off"} " +
-                "sweep=${render.filterSweep}",
+                "style=${lanes.style.id.id} lock=${lanes.phaseLock} handoff=${lanes.handoffAt} " +
+                "inStart=${lanes.inStartAt} echo=${if (lanes.echo) "${lanes.echoSecondsF}s" else "off"}",
         )
 
         holdAtEnd(out)
@@ -1248,29 +1472,47 @@ class CrossfadeController(
         // settings rather than whatever the standby was left on last time.
         into.skipSilenceEnabled = out.skipSilenceEnabled
         into.repeatMode = out.repeatMode
-        into.shuffleModeEnabled = out.shuffleModeEnabled
+        into.shuffleModeEnabled = false
         // Stacks on top of the listener's speed control rather than replacing
         // it, so a beatmatched transition and "play everything at 1.25x" don't
         // fight each other. Undone in [finish].
         into.setPlaybackSpeed((AppSettings.playbackSpeed.value * incomingPlaybackRate).toFloat())
         into.volume = 0f
-        val setNanos0 = SystemClock.elapsedRealtimeNanos()
-        into.setMediaItems(items, nextIndex, incomingCueTimeMs)
-        val setDurationUs = (SystemClock.elapsedRealtimeNanos() - setNanos0) / 1000L
-        Log.d(TAG, "standby setMediaItems: ${items.size} tracks in ${setDurationUs}µs")
         // Before `prepare`, so the standby's per-player audio state is right
         // for the incoming track from its very first decoded frame rather than
         // from the handoff, which is half a blend too late.
-        items.getOrNull(nextIndex)?.let { item ->
-            val after = into.nextMediaItemIndex
-            val afterId = if (after == C.INDEX_UNSET) null else items.getOrNull(after)?.mediaId
-            onArmIncoming(item, afterId)
-        }
+        val inItem = out.getMediaItemAt(nextIndex)
+        val after = into.nextMediaItemIndex
+        val afterId = if (after in 0 until out.mediaItemCount) out.getMediaItemAt(after).mediaId else null
+        onArmIncoming(inItem, afterId)
         // Buffers without sounding. Started for real in [startFade].
         into.playWhenReady = false
         into.prepare()
+        if (smart && plan != null) {
+            val outItem = if (outgoingItemIndex in 0 until out.mediaItemCount) {
+                out.getMediaItemAt(outgoingItemIndex)
+            } else {
+                null
+            }
+            if (outItem != null) {
+                val outDuration = out.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                val geometry = mixGeometry()
+                prefetchMixWaves(
+                    outItem, inItem, outDuration, queuedDurationMs(inItem),
+                    geometry.outStart, geometry.outEnd, geometry.inStart, geometry.ratio,
+                )
+            }
+        }
 
         phase = Phase.ARMING
+        if (smart) {
+            // The AutoMix visual keeps the queue it was armed against, so it
+            // needs its own snapshot; the plain crossfade above no longer
+            // copies the queue at every boundary.
+            val snapshot = List(out.mediaItemCount) { out.getMediaItemAt(it) }
+            armAutoMixVisual(out, into, nextIndex, snapshot)
+            onArmAutoMixIncoming(inItem)
+        }
         return true
     }
 
@@ -1405,7 +1647,7 @@ class CrossfadeController(
         } else {
             0f
         }
-        rideFilters(0f, outgoingAt.takeIf { it > 0f }?.coerceAtMost(1f))
+        rideLanes(lanes.inStartAt, outgoingAt.takeIf { it > 0f }?.coerceAtMost(1f))
         if (rampSteps > 0) rampOutgoing(out)
 
         // Wait for the track to actually reach the fade point. [fadeEndMs] is
@@ -1431,7 +1673,10 @@ class CrossfadeController(
         val into = incoming ?: return bail()
 
         into.volume = 0f
-        into.playWhenReady = true
+        // A style that brings the incoming song in partway through the blend
+        // starts it from [driveFade], when the blend reaches that point.
+        incomingStarted = lanes.inStartAt <= 0f
+        if (incomingStarted) into.playWhenReady = true
         fadeStartedAt = SystemClock.elapsedRealtime()
         nudgeUntil = 0L
         lockCount = 0
@@ -1455,10 +1700,12 @@ class CrossfadeController(
         // it for a frame otherwise.
         publishBlend(out, into, force = true)
         AppSettings.smartMixInProgress.value = isRealMix()
+        if (isRealMix()) publishMixView(out, into)
         // The bar fills to the end through the first half of the blend, which
         // would run straight over the marker for the transition now under way.
         AppSettings.smartTransitionWindow.value = null
         phase = Phase.FADING
+        AutoMixVisualFeed.start(visualGeneration, audioSeconds = 0.0)
     }
 
     /**
@@ -1469,7 +1716,12 @@ class CrossfadeController(
      * point it becomes the louder of the two. From here [outgoing] is the idle
      * player, still audible, being faded away.
      */
-    private fun handOff(out: ExoPlayer, into: ExoPlayer) {
+    private fun handOff(
+        out: ExoPlayer,
+        into: ExoPlayer,
+        visualAudioSeconds: Double? = null,
+        visualEndSeconds: Double? = null,
+    ) {
         if (handedOff) return
         // AutoPlay may have appended to the queue since the standby was loaded
         // with a copy of it — during arming or the first half of the blend,
@@ -1483,7 +1735,32 @@ class CrossfadeController(
         // firing on a player this class is about to demote.
         listenTo(into)
         handedOff = true
+        AutoMixVisualFeed.pending(visualGeneration)?.let { visual ->
+            val expected = visualQueue.getOrNull(visual.incoming.armedIndex)
+            if (expected == null || into.currentMediaItemIndex != visual.incoming.armedIndex ||
+                !sameVisualQueueItem(expected, into.currentMediaItem)
+            ) {
+                cancelAutoMixVisual()
+            } else {
+                visualQueue = (0 until into.mediaItemCount).map(into::getMediaItemAt)
+                visualCurrentIndex = into.currentMediaItemIndex
+            }
+        }
+        val endOfItemSample = if (visualAudioSeconds == null && AutoMixVisualFeed.pending(visualGeneration) != null) {
+            // A hold can hand over between ticks. Sample positions without advancing
+            // the interpolated clock used by the faders, before changing session roles.
+            val span = effectiveFadeSpan(into)
+            val axisMs = if (lanes.advanced) span * mediaRatio.toFloat() else span.toFloat()
+            val elapsed = (into.currentPosition - incomingCueTimeMs).coerceAtLeast(0L).toFloat()
+            val remaining = out.duration.takeIf { it != C.TIME_UNSET && it > 0L }?.minus(out.currentPosition)
+            val endProgress = remaining?.let { (span - it).toFloat() / span } ?: 0f
+            val progress = maxOf(blendProgress(out.currentPosition.toDouble(), elapsed, axisMs), endProgress).coerceIn(0f, 1f)
+            (progress * axisMs / 1000.0) to (axisMs / 1000.0)
+        } else null
         onHandoff(out, into)
+        val swap = visualAudioSeconds ?: endOfItemSample?.first
+        val end = visualEndSeconds ?: endOfItemSample?.second
+        if (swap != null && end != null) AutoMixVisualFeed.swap(visualGeneration, swap, end)
 
         // The outgoing player holds the whole queue too, and a standard
         // crossfade runs right up to its track's natural end — at which point
@@ -1530,6 +1807,34 @@ class CrossfadeController(
         Log.d(TAG, "reconciled ${appended.size} appended item(s) onto the incoming player")
     }
 
+    private fun effectiveFadeSpan(player: ExoPlayer): Long {
+        val remainingIncoming = player.duration
+            .takeIf { it != C.TIME_UNSET && it > 0L }
+            ?.minus(incomingCueTimeMs)
+            ?.coerceAtLeast(0L)
+        val incomingCap = remainingIncoming?.div(3) ?: Long.MAX_VALUE
+        return minOf(fadeMs, incomingCap).coerceAtLeast(1L)
+    }
+
+    /**
+     * How far into the blend the outgoing track has carried it, off its own
+     * position: what times the blend before a late-starting incoming track is
+     * playing to time it by.
+     */
+    private fun outgoingProgress(outPositionMs: Double): Float =
+        if (fadeMs > 0L && fadeEndMs > 0L) ((outPositionMs - (fadeEndMs - fadeMs)) / fadeMs).toFloat() else 1f
+
+    /**
+     * Where the blend is, as heard: off the incoming track's position once it
+     * plays (it started at [Lanes.inStartAt]), off the outgoing one's before.
+     */
+    private fun blendProgress(outPositionMs: Double, elapsedMs: Float, wallSpan: Float): Float =
+        if (incomingStarted) {
+            lanes.inStartAt + elapsedMs / wallSpan
+        } else {
+            outgoingProgress(outPositionMs).coerceIn(0f, lanes.inStartAt)
+        }
+
     /**
      * The crossfade proper.
      *
@@ -1555,69 +1860,96 @@ class CrossfadeController(
         // end of an 8-second fade — finishing the blend on its first tick and
         // landing as an abrupt cut, which is precisely the failure a cued
         // transition is supposed to avoid.
-        val remainingIncoming = player.duration
-            .takeIf { it != C.TIME_UNSET && it > 0L }
-            ?.minus(incomingCueTimeMs)
-            ?.coerceAtLeast(0L)
-        val incomingCap = remainingIncoming?.div(3) ?: Long.MAX_VALUE
-        val span = minOf(fadeMs, incomingCap).coerceAtLeast(1L)
-        val elapsed = (inClock.read(player) - incomingCueTimeMs).coerceAtLeast(0.0).toFloat()
+        val span = effectiveFadeSpan(player)
         // Advanced: [fadeMs] is outgoing time, and a stretched incoming track
         // covers `rate` times as much of its own timeline in it — unscaled, a
         // 4% stretch finished the blend 4% early and left the incoming drop
         // landing after it rather than on its end.
-        val wallSpan = if (render.advanced) span * mediaRatio.toFloat() else span.toFloat()
-        val incomingProgress = (elapsed / wallSpan).coerceIn(0f, 1f)
+        val wallSpan = if (lanes.advanced) span * mediaRatio.toFloat() else span.toFloat()
+        // Through [outClock], not the raw report: near the file end this term leads the
+        // blend, and the raw position only moves every ~280ms (see [PositionClock]). Read
+        // raw, the faders and the AutoMix artwork reveal advanced in quarter-second lurches.
+        val outPos = outClock.read(out)
         // Duration/decoder timing can put the real file end ahead of the
         // analysed anchor. In that case the outgoing deck must still reach
         // zero before its final sample instead of remaining loud and appearing
         // to stop. Normally this is zero and incoming timing remains authority.
-        val outRemaining = out.duration.takeIf { it != C.TIME_UNSET && it > 0L }
-            ?.minus(out.currentPosition)
+        val outRemaining = out.duration.takeIf { it != C.TIME_UNSET && it > 0L }?.minus(outPos.toLong())
         val endDrivenProgress = outRemaining?.let {
             ((span - it).toFloat() / span).coerceIn(0f, 1f)
         } ?: 0f
-        val progress = maxOf(incomingProgress, endDrivenProgress)
+        // A style that brings the next song in partway (an echo out) starts it
+        // here, once the outgoing track has carried the blend that far.
+        if (!incomingStarted && maxOf(outgoingProgress(outPos), endDrivenProgress) >= lanes.inStartAt) {
+            incomingStarted = true
+            inClock.reset()
+            player.playWhenReady = out.playWhenReady
+            Log.d(TAG, "incoming starts at out=${out.currentPosition}ms")
+        }
+        // Measured from where the incoming track was *cued*, not from zero. A
+        // Automix plan can drop it in mid-arrangement, and reading its raw
+        // position as elapsed-fade would put a cue at 0:45 instantly past the
+        // end of an 8-second fade.
+        val elapsed = (inClock.read(player) - incomingCueTimeMs).coerceAtLeast(0.0).toFloat()
+        // Uncapped: an echo's repeats ring on past the end of the blend.
+        val heard = maxOf(blendProgress(outPos, elapsed, wallSpan), endDrivenProgress)
+        val progress = heard.coerceIn(0f, 1f)
 
         // Before the handoff the session is still the outgoing player, so a
         // failure on the incoming one would otherwise go unheard: its position
         // stops, the blend parks at whatever mix it had reached, and the
         // outgoing track runs out under it.
-        if (!handedOff && player.playbackState == Player.STATE_IDLE) return bail()
+        if (!handedOff && incomingStarted && player.playbackState == Player.STATE_IDLE) return bail()
 
-        // Faders act at the speaker; everything in the DSP chain — the filters
-        // and the headroom trim — acts where each sink is writing, its lead
-        // ahead of that. So those are aimed at the blend as it will be when the
-        // audio they touch is played, each side by its own lead.
-        val incomingAt = ((elapsed + tracks.incomingLeadMs()) / wallSpan).coerceIn(0f, 1f)
-        val outgoingAt = (progress + tracks.outgoingLeadMs() / span.toFloat()).coerceIn(0f, 1f)
-
-        val rise = mixRise(progress)
-        val fall = mixFall(progress)
-        player.volume = rise
-        out.volume = if (ranOn(out)) 0f else fall
-        onBlendHeadroom(
-            headroomFor(mixRise(outgoingAt), outgoingLevel(elapsed / wallSpan + tracks.outgoingLeadMs() / span.toFloat(), wallSpan)),
-        )
-        if (render.phaseLock) holdPhase(out, player, progress)
-
-        // The midpoint, or sooner if the outgoing track is about to run out
-        // from under it: until the handoff its queue still runs on past the
-        // track, and reaching the end would start the next item — the very
-        // song fading in — a second time on the player that is leaving.
-        if (!handedOff && (progress >= render.handoffAt || (outRemaining != null && outRemaining <= HANDOFF_GUARD_MS))) {
-            handOff(out, player)
+        // Faders act at the speaker; everything in the DSP chain — the filters,
+        // the EQ, the echo and the headroom trim — acts where each sink is
+        // writing, its lead ahead of that. So those are aimed at the blend as it
+        // will be when the audio they touch is played, each side by its own lead.
+        val incomingAt = if (incomingStarted) {
+            (lanes.inStartAt + (elapsed + tracks.incomingLeadMs()) / wallSpan).coerceIn(0f, 1f)
+        } else {
+            lanes.inStartAt
         }
+        val outgoingLead = tracks.outgoingLeadMs() / span.toFloat()
+        val outgoingAt = (progress + outgoingLead).coerceIn(0f, 1f)
+
+        player.volume = lanes.gain(false, progress)
+        // The fader carries the repeats too, so an echo out leaves it up and
+        // fades the dry signal in the chain instead — see [rideLanes].
+        out.volume = when {
+            ranOn(out) -> 0f
+            lanes.echo -> 1f
+            else -> lanes.gain(true, progress)
+        }
+        onBlendHeadroom(headroomFor(lanes.gain(false, outgoingAt), outgoingLevel(heard + outgoingLead, wallSpan)))
+        if (lanes.phaseLock) holdPhase(out, player, progress)
+
+        // Where the style hands the low end over (or the midpoint), or sooner if
+        // the outgoing track is about to run out from under it: until the
+        // handoff its queue still runs on past the track, and reaching the end
+        // would start the next item — the very song fading in — a second time
+        // on the player that is leaving.
+        val visualEnd = wallSpan / 1000.0
+        val visualTime = progress * wallSpan / 1000.0
+        if (!handedOff && (progress >= lanes.handoffAt || (outRemaining != null && outRemaining <= HANDOFF_GUARD_MS))) {
+            if (!incomingStarted) {
+                incomingStarted = true
+                player.playWhenReady = out.playWhenReady
+            }
+            handOff(out, player, visualTime, visualEnd)
+        }
+        AutoMixVisualFeed.advance(visualGeneration, visualTime, visualEnd)
+        if (progress >= 1f) AutoMixVisualFeed.complete(visualGeneration)
         publishBlend(out, player)
-        rideFilters(incomingAt, outgoingAt)
+        if (AppSettings.smartMixView.value != null) AppSettings.smartMixProgress.value = progress
+        rideLanes(incomingAt, outgoingAt)
 
         // Finish when the fade runs its course or its setting is switched off.
         // The outgoing decoder ending is not completion: its final sample may
         // arrive early, and the incoming fader still has to finish rising.
-        // Checked against the
-        // setting that actually started it — a Automix normally runs with
-        // [configuredFadeMs] at zero, and reading that as "turned off" would
-        // end every Automix on its first tick.
+        // Checked against the setting that actually started it — a Automix
+        // normally runs with [configuredFadeMs] at zero, and reading that as
+        // "turned off" would end every Automix on its first tick.
         val settingSwitchedOff = if (smartFadeActive) {
             !AppSettings.smartFadeEnabled.value
         } else {
@@ -1626,11 +1958,15 @@ class CrossfadeController(
         // An echo out rings past the end of the blend, carried by the outgoing
         // player's own silenced audio, so that player is kept until its tail
         // has been heard out.
-        val tailDone = !render.echo || elapsed / wallSpan >= render.echoAt + render.echoTailMs / wallSpan
+        val tailDone = !lanes.echo || heard >= lanes.echoEndsAt + lanes.echoTailMs / wallSpan
         val done = (progress >= 1f && tailDone) || settingSwitchedOff
         if (done) {
             // A blend cut short before its midpoint still ends on the incoming
             // track — it is the one playing on, and what [finish] keeps.
+            if (!incomingStarted) {
+                incomingStarted = true
+                player.playWhenReady = out.playWhenReady
+            }
             handOff(out, player)
             finish()
         }
@@ -1689,6 +2025,348 @@ class CrossfadeController(
             beatAnchorNanos = anchor,
             playing = playing,
         )
+    }
+
+    /**
+     * The overlap on each track's own timeline, as the mix popup draws it,
+     * and the context shown either side of it. Fixed by the plan, so arming
+     * and the blend agree on it.
+     */
+    private class MixGeometry(val outStart: Double, val outEnd: Double, val inStart: Double, val inEnd: Double, val ratio: Double) {
+        val outSpan get() = outEnd - outStart
+        val context get() = outSpan * MIX_VIEW_CONTEXT
+        val outFrom get() = outStart - context
+        val outTo get() = outEnd + context
+        val inFrom get() = inStart - context * ratio
+        val inTo get() = inEnd + context * ratio
+    }
+
+    private fun mixGeometry(): MixGeometry {
+        val outEnd = fadeEndMs / 1000.0
+        val outStart = outEnd - (fadeMs / 1000.0).coerceAtLeast(0.5)
+        val ratio = if (lanes.advanced) mediaRatio else 1.0
+        val inStart = incomingCueTimeMs / 1000.0
+        return MixGeometry(outStart, outEnd, inStart, inStart + (outEnd - outStart) * ratio, ratio)
+    }
+
+    /** A decoded waveform and the stretch of its track, in seconds, it covers. */
+    private class DeckWave(val mediaId: String, val from: Double, val to: Double, val bands: MixWaveform.Bands) {
+        fun covers(id: String, start: Double, end: Double) = id == mediaId && from <= start + 0.05 && to >= end - 0.05
+    }
+
+    /**
+     * The waveforms for the next transition. Decoded ahead of it — see
+     * [prefetchMixWaves] — so the popup has them the moment the blend starts.
+     */
+    private var outgoingWave: DeckWave? = null
+    private var incomingWave: DeckWave? = null
+
+    /** Which pair [mixViewJob] is decoding, so a tick does not start it twice. */
+    private var mixWavePair: String? = null
+
+    /** The media ids [mixViewJob] has still to decode, which the popup shows as skeletons. */
+    private val pendingWaveIds = mutableSetOf<String>()
+
+    /**
+     * When a media id's waveform last failed to decode. Held off for
+     * [MIX_WAVE_RETRY_MS] rather than retried on the next tick, which with the
+     * popup open would be four failing decodes a second.
+     */
+    private val failedWaveAt = mutableMapOf<String, Long>()
+
+    private fun waveFailedRecently(id: String) =
+        failedWaveAt[id]?.let { SystemClock.elapsedRealtime() - it < MIX_WAVE_RETRY_MS } == true
+
+    /**
+     * Decodes both waveforms the mix popup will draw, once the next
+     * transition is [MIX_PREFETCH_MS] away. Padded beyond the popup's own
+     * context, since the plan can still shift a little before it arms; the
+     * popup places each waveform by its time, so the extra is simply offscreen.
+     *
+     * Only the windows themselves are decoded, never the whole file, and on a
+     * background thread long before they are needed: a blend can be over in
+     * a few seconds, which is less than a decode deep into a file can take.
+     */
+    private fun prefetchMixWaves(
+        outItem: MediaItem,
+        inItem: MediaItem,
+        outDurationMs: Long,
+        inDurationMs: Long,
+        outStart: Double,
+        outEnd: Double,
+        inStart: Double,
+        ratio: Double,
+        /** Each side on its own: the popup's preview decodes a track as soon as that one is measured. */
+        wantOut: Boolean = true,
+        wantIn: Boolean = true,
+    ) {
+        // Waveforms exist only for the mix view/preview. Decoding both decks
+        // for a popup nobody opens wastes two cache reads on every boundary.
+        if (!shouldPrefetchMixWaves(AppSettings.smartMixView.value, AppSettings.smartMixPreview.value)) return
+        val span = (outEnd - outStart).coerceAtLeast(0.5)
+        val pad = span * MIX_VIEW_CONTEXT + MIX_PREFETCH_PAD_SECONDS
+        val outFrom = (outStart - pad).coerceAtLeast(0.0)
+        val outTo = outEnd + pad
+        val inFrom = (inStart - pad * ratio).coerceAtLeast(0.0)
+        val inTo = inStart + (span + pad) * ratio
+        val pair = "${outItem.mediaId}->${inItem.mediaId}"
+        if (mixWavePair != null && mixWavePair != pair) failedWaveAt.clear()
+        val outReady = !wantOut || waveFailedRecently(outItem.mediaId) ||
+            outgoingWave?.covers(outItem.mediaId, outFrom + MIX_PREFETCH_PAD_SECONDS, outTo - MIX_PREFETCH_PAD_SECONDS) == true
+        val inReady = !wantIn || waveFailedRecently(inItem.mediaId) ||
+            incomingWave?.covers(inItem.mediaId, inFrom + MIX_PREFETCH_PAD_SECONDS, inTo - MIX_PREFETCH_PAD_SECONDS) == true
+        if (outReady && inReady) return
+        if (mixViewJob?.isActive == true && mixWavePair == pair) return
+        mixViewJob?.cancel()
+        mixWavePair = pair
+        pendingWaveIds.clear()
+        if (!outReady) pendingWaveIds += outItem.mediaId
+        if (!inReady) pendingWaveIds += inItem.mediaId
+        republishWaves()
+        mixViewJob = scope.launch {
+            suspend fun wave(item: MediaItem, durationMs: Long, from: Double, to: Double): DeckWave? =
+                withContext(Dispatchers.IO) {
+                    val began = SystemClock.elapsedRealtime()
+                    val bins = ((to - from) * MIX_WAVE_BINS_PER_SECOND).toInt().coerceIn(64, MIX_WAVE_MAX_BINS)
+                    val bands = runCatching { mixWaveform(item, durationMs, from, to, bins) }
+                        .onFailure { Log.w(TAG, "mix waveform failed for ${item.mediaId}", it) }
+                        .getOrNull()
+                    Log.d(
+                        TAG,
+                        "mix waveform ${item.mediaId} " +
+                            String.format(Locale.ROOT, "%.1f-%.1fs", from, to) +
+                            ": ${if (bands == null) "none" else "ok"} in ${SystemClock.elapsedRealtime() - began}ms",
+                    )
+                    bands?.let { DeckWave(item.mediaId, from, to, it) }
+                }
+            if (!outReady) {
+                outgoingWave = wave(outItem, outDurationMs, outFrom, outTo)
+                if (outgoingWave == null) failedWaveAt[outItem.mediaId] = SystemClock.elapsedRealtime()
+                pendingWaveIds -= outItem.mediaId
+                republishWaves()
+            }
+            if (!inReady) {
+                incomingWave = wave(inItem, inDurationMs, inFrom, inTo)
+                if (incomingWave == null) failedWaveAt[inItem.mediaId] = SystemClock.elapsedRealtime()
+                pendingWaveIds -= inItem.mediaId
+                republishWaves()
+            }
+        }
+    }
+
+    /** Puts whatever waveforms have arrived into the views the popup can be showing. */
+    private fun republishWaves() {
+        AppSettings.smartMixView.value?.let { AppSettings.smartMixView.value = withWaves(it, mixViewIds) }
+        AppSettings.smartMixPreview.value?.let { AppSettings.smartMixPreview.value = withWaves(it, mixPreviewIds) }
+    }
+
+    /** [view] with the decoded waveforms of [ids] in, and each deck marked while its own is still coming. */
+    private fun withWaves(view: MixTransitionView, ids: Pair<String, String>?): MixTransitionView {
+        fun MixDeck.with(wave: DeckWave?, id: String?): MixDeck {
+            val decoded = if (wave != null && wave.mediaId == id) {
+                withWave(wave.bands.low, wave.bands.mid, wave.bands.high, wave.from, wave.to)
+            } else {
+                this
+            }
+            return decoded.withDecoding(id != null && id in pendingWaveIds)
+        }
+        return view.withDecks(
+            view.outgoing.with(outgoingWave, ids?.first),
+            view.incoming.with(incomingWave, ids?.second),
+        )
+    }
+
+    /** The media ids of the blend [AppSettings.smartMixView] is showing. */
+    private var mixViewIds: Pair<String, String>? = null
+
+    /** The media ids of the pair [AppSettings.smartMixPreview] lays out. */
+    private var mixPreviewIds: Pair<String, String>? = null
+
+    /** When [AppSettings.smartMixPreview] was last planned, so one nothing is planning any more is let go. */
+    private var mixPreviewAt = 0L
+
+    /** What the last preview showed, so a tick that changes nothing does not republish it. */
+    private var mixPreviewKey = ""
+
+    /**
+     * Lays the next transition out for a mix popup opened by hand between
+     * blends: the same decks, frame and faders the blend will show, from the
+     * plan as it stands. Only while the popup is up — nobody else reads it —
+     * and its waveforms are decoded now rather than [MIX_PREFETCH_MS] out,
+     * because someone is looking.
+     *
+     * A side still being measured goes out flagged and without numbers, and
+     * the popup draws a skeleton for it; the frame it sits in may still move
+     * as that measurement lands.
+     */
+    private fun publishMixPreview(
+        currentItem: MediaItem,
+        nextItem: MediaItem,
+        duration: Long,
+        nextDuration: Long,
+        currentAnalysis: TrackAnalysis,
+        nextAnalysis: TrackAnalysis,
+        state: SmartAnalysis,
+        plan: TransitionPlan,
+        advanced: Boolean,
+    ) {
+        if (!AppSettings.mixViewOpen.value || AppSettings.smartMixView.value != null) return
+        mixPreviewAt = SystemClock.elapsedRealtime()
+        val outStart = plan.transitionStart
+        val outEnd = maxOf(plan.transitionEnd, outStart + 0.5)
+        val inStart = plan.incomingCueTime
+        val ratio = plan.incomingPlaybackRate / plan.outgoingPlaybackRate.coerceAtLeast(0.01)
+        val geometry = MixGeometry(outStart, outEnd, inStart, inStart + (outEnd - outStart) * ratio, ratio)
+        val currentAnalysing = state.current == TrackAnalysisState.WAITING || state.current == TrackAnalysisState.ANALYSING
+        val nextAnalysing = state.next == TrackAnalysisState.WAITING || state.next == TrackAnalysisState.ANALYSING
+        val beatSeconds = if (currentAnalysis.isUsable) plan.beatSeconds else 0.0
+        val beats = if (beatSeconds > 0) (geometry.outSpan / beatSeconds).roundToInt() else 0
+
+        // Before the waveforms, so a decode that starts now is marked on the decks below.
+        prefetchMixWaves(
+            currentItem, nextItem, duration, nextDuration, outStart, outEnd, inStart, ratio,
+            wantOut = currentAnalysis.isUsable,
+            wantIn = nextAnalysis.isUsable,
+        )
+
+        val ids = currentItem.mediaId to nextItem.mediaId
+        val key = "${ids.first}|${ids.second}|${round(outStart * 20)}|${round(outEnd * 20)}|${round(inStart * 20)}|" +
+            "$beats|$currentAnalysing|$nextAnalysing|${currentAnalysis.bpm}|${nextAnalysis.bpm}|" +
+            "${currentAnalysis.key}|${nextAnalysis.key}|${plan.transitionStyle}|${plan.bassSwap}"
+        if (key == mixPreviewKey && mixPreviewIds == ids && AppSettings.smartMixPreview.value != null) return
+        mixPreviewKey = key
+
+        // The plan's own fader curves, off the same lanes the blend will ride.
+        val planned = lanesFor(plan)
+        val samples = MIX_VIEW_FADER_POINTS
+        val wallSpan = (plan.fadeMs * if (planned.advanced) ratio else 1.0).toFloat()
+        val fadeOut = FloatArray(samples) { outgoingLevel(it / (samples - 1f), wallSpan, planned).coerceIn(0f, 1f) }
+        val fadeIn = FloatArray(samples) { planned.gain(false, it / (samples - 1f)) }
+
+        fun deck(item: MediaItem, analysis: TrackAnalysis, durationMs: Long, analysing: Boolean, from: Double, to: Double) = MixDeck(
+            title = item.mediaMetadata.title?.toString().orEmpty(),
+            artist = item.mediaMetadata.artist?.toString().orEmpty(),
+            artworkUrl = item.mediaMetadata.artworkUri?.toString(),
+            bpm = if (analysis.isUsable) analysis.bpm else 0.0,
+            key = if (analysis.isUsable) analysis.key else "",
+            durationMs = durationMs.takeIf { it > 0L } ?: (analysis.duration * 1000).roundToLong(),
+            waveStart = from,
+            waveEnd = to,
+            analysing = analysing,
+        )
+
+        mixPreviewIds = ids
+        AppSettings.smartMixPreview.value = withWaves(
+            MixTransitionView(
+                outgoing = deck(currentItem, currentAnalysis, duration, currentAnalysing, geometry.outFrom, geometry.outTo),
+                incoming = deck(nextItem, nextAnalysis, nextDuration, nextAnalysing, geometry.inFrom, geometry.inTo),
+                outStart = outStart,
+                outEnd = outEnd,
+                inStart = geometry.inStart,
+                inEnd = geometry.inEnd,
+                beats = beats,
+                beatMarks = beatMarks(currentAnalysis, outStart, outEnd, beatSeconds),
+                fadeOut = fadeOut,
+                fadeIn = fadeIn,
+                bassSwapAt = planned.bassSwapAt,
+            ),
+            ids,
+        )
+    }
+
+    /**
+     * Lets the preview go once the popup is closed, a blend has taken over, or
+     * nothing has planned the pair for a while — the queue ran out, a party
+     * started, Automix was switched off. Only between blends: arming plans
+     * nothing, and the preview is still the right picture until the blend
+     * replaces it.
+     */
+    private fun expireMixPreview() {
+        if (AppSettings.smartMixPreview.value == null) return
+        val stale = phase == Phase.IDLE && SystemClock.elapsedRealtime() - mixPreviewAt > MIX_PREVIEW_STALE_MS
+        if (AppSettings.mixViewOpen.value && AppSettings.smartMixView.value == null && !stale) return
+        AppSettings.smartMixPreview.value = null
+        mixPreviewIds = null
+        mixPreviewKey = ""
+    }
+
+    /** Beats inside [outStart]..[outEnd] on [analysis]'s grid, as fractions of it, for the popup's grid lines. */
+    private fun beatMarks(analysis: TrackAnalysis, outStart: Double, outEnd: Double, beatSeconds: Double): FloatArray {
+        if (beatSeconds <= 0) return FloatArray(0)
+        val span = outEnd - outStart
+        val anchor = analysis.downbeats.lastOrNull { it <= outStart } ?: outStart
+        val first = anchor + ceil((outStart - anchor) / beatSeconds) * beatSeconds
+        return generateSequence(first) { it + beatSeconds }
+            .takeWhile { it <= outEnd + 1e-6 }
+            .map { ((it - outStart) / span).toFloat() }
+            .toList().toFloatArray()
+    }
+
+    /**
+     * Lays the blend just started out for the mix popup: both tracks' cards,
+     * where the overlap sits on each timeline, its beats and the faders it
+     * will ride, with whichever waveforms have already been decoded.
+     */
+    private fun publishMixView(out: ExoPlayer, into: ExoPlayer) {
+        val plan = planInFlight ?: return
+        val outItem = out.currentMediaItem ?: return
+        val inItem = into.currentMediaItem ?: return
+        val geometry = mixGeometry()
+        val outStart = geometry.outStart
+        val outEnd = geometry.outEnd
+        val outSpan = geometry.outSpan
+        val beatSeconds = plan.beatSeconds
+        val beats = if (beatSeconds > 0) (outSpan / beatSeconds).roundToInt() else 0
+        val marks = beatMarks(outgoingAnalysis, outStart, outEnd, beatSeconds)
+        val wallSpan = (fadeMs * if (lanes.advanced) mediaRatio else 1.0).toFloat()
+        val samples = MIX_VIEW_FADER_POINTS
+        val fadeOut = FloatArray(samples) { outgoingLevel(it / (samples - 1f), wallSpan).coerceIn(0f, 1f) }
+        val fadeIn = FloatArray(samples) { lanes.gain(false, it / (samples - 1f)) }
+
+        fun deck(item: MediaItem, player: ExoPlayer, analysis: TrackAnalysis, from: Double, to: Double) = MixDeck(
+            title = item.mediaMetadata.title?.toString().orEmpty(),
+            artist = item.mediaMetadata.artist?.toString().orEmpty(),
+            artworkUrl = item.mediaMetadata.artworkUri?.toString(),
+            bpm = analysis.bpm,
+            key = analysis.key,
+            durationMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                ?: (analysis.duration * 1000).roundToLong(),
+            waveStart = from,
+            waveEnd = to,
+        )
+
+        AppSettings.smartMixProgress.value = 0f
+        mixViewIds = outItem.mediaId to inItem.mediaId
+        // The blend is the picture from here; a popup opened on the plan moves onto it.
+        AppSettings.smartMixPreview.value = null
+        mixPreviewIds = null
+        mixPreviewKey = ""
+        AppSettings.smartMixView.value = MixTransitionView(
+            outgoing = deck(outItem, out, outgoingAnalysis, geometry.outFrom, geometry.outTo),
+            incoming = deck(inItem, into, incomingAnalysis, geometry.inFrom, geometry.inTo),
+            outStart = outStart,
+            outEnd = outEnd,
+            inStart = geometry.inStart,
+            inEnd = geometry.inEnd,
+            beats = beats,
+            beatMarks = marks,
+            fadeOut = fadeOut,
+            fadeIn = fadeIn,
+            bassSwapAt = lanes.bassSwapAt,
+        )
+        republishWaves()
+    }
+
+    private fun clearMixView() {
+        mixViewJob?.cancel()
+        mixViewJob = null
+        mixWavePair = null
+        mixViewIds = null
+        outgoingWave = null
+        incomingWave = null
+        pendingWaveIds.clear()
+        failedWaveAt.clear()
+        AppSettings.smartMixView.value = null
     }
 
     /** Whether [beatMs] and [anchor] describe the grid [last] already published, to within a tick's jitter. */
@@ -1776,6 +2454,70 @@ class CrossfadeController(
         finish()
     }
 
+
+    // ---- Stats for nerds ----------------------------------------------------
+
+    private var lastSmartPlan: TransitionPlan? = null
+    private var lastSmartPlanStartMs = 0L
+
+    /**
+     * The detailed Automix line under the stream stats: both songs' analysis
+     * while it waits, then the planned mix and why a pair isn't beatmatched.
+     */
+    private fun publishAutomixDetail() {
+        val player = active()
+        val item = player.currentMediaItem
+        val text = when {
+            !AppSettings.smartFadeEnabled.value || item == null || mixingHeld() -> null
+            else -> describeAutomix(player, item)
+        }
+        if (AppSettings.automixDetail.value != text) AppSettings.automixDetail.value = text
+    }
+
+    private fun describeAutomix(player: ExoPlayer, item: MediaItem): String {
+        val nextIndex = player.nextMediaItemIndex
+        val next = if (nextIndex == C.INDEX_UNSET) null else player.getMediaItemAt(nextIndex)
+        val plan = lastSmartPlan
+        val seam = plan?.mixStyle == MixStyleId.SEAM.id
+        if (plan != null && next != null && (AppSettings.smartTransitionWindow.value != null || seam)) {
+            val inSeconds = ((lastSmartPlanStartMs - player.currentPosition) / 1000.0).coerceAtLeast(0.0)
+            val whenText = if (inSeconds > 0) "in ${ceil(inSeconds).toInt()} s" else "now"
+            // No blend to mark on the seek bar, so this line is the one place
+            // that says the join will be gapless, and why.
+            if (seam) {
+                val why = plan.policyReasons.getOrNull(1)?.substringBefore(":")?.takeIf { it.isNotBlank() }
+                return "Automix · gapless join $whenText" + (why?.let { " · $it" }.orEmpty())
+            }
+            val bars = plan.transitionBeats / 4
+            val length = if (bars > 0) "$bars bars" else "${"%.1f".format(Locale.ROOT, plan.fadeSeconds)} s"
+            val rate = plan.incomingPlaybackRate
+            val stretch = when {
+                plan.transitionStyle != TransitionStyle.DJ_BLEND -> ""
+                abs(rate - 1) < 0.0005 -> " · same tempo"
+                else -> " · next at ${"%.3f".format(Locale.ROOT, rate)}×"
+            }
+            val name = plan.mixStyleName.ifBlank { "mix" }
+            val why = plan.policyReasons.take(2).joinToString(": ").takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            return "Automix · $name $whenText · $length$stretch$why"
+        }
+        fun label(target: MediaItem?, outgoing: Boolean): String {
+            if (target == null) return "none"
+            val analysis = analysisFor(target)
+            val state = stateOf(target, analysis)
+            if (state == TrackAnalysisState.ANALYSING) return "analysing…"
+            if (state == TrackAnalysisState.WAITING) return "waiting"
+            if (state == TrackAnalysisState.FAILED || !analysis.isUsable) return "failed"
+            val side = if (outgoing) analysis.tailBeats else analysis.headBeats
+            val bpm = side?.bpm ?: analysis.bpm
+            val confidence = side?.confidence ?: analysis.beatConfidence
+            val key = analysis.key.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+            val grid = if (side != null) "model grid" else "dsp grid"
+            val refining = if (state == TrackAnalysisState.REFINING) ", refining" else ""
+            return "analysed (${bpm.roundToInt()} BPM$key, $grid ${"%.2f".format(Locale.ROOT, confidence)}$refining)"
+        }
+        return "Automix · this song: ${label(item, true)} · next: ${label(next, false)}"
+    }
+
     // ---- Lifecycle of a transition -----------------------------------------
 
     /**
@@ -1790,10 +2532,12 @@ class CrossfadeController(
      * away gracefully.
      */
     private fun bail() {
+        cancelAutoMixVisual()
         if (phase == Phase.IDLE || phase == Phase.BAILING) return
         Log.d(TAG, "bail from $phase")
         AppSettings.smartMixInProgress.value = false
         AppSettings.smartMixBlend.value = null
+        clearMixView()
         if (!handedOff && phase != Phase.FADING) {
             // Nothing was ever audible; no ramp to run.
             finish()
@@ -1801,7 +2545,7 @@ class CrossfadeController(
         }
         // Glided open rather than snapped: both tracks are audible here, and
         // if the bail caught a bass swap mid-handover a low end is currently
-        // lifted out. Dropping a 24 dB/octave filter in one buffer is the click
+        // lifted out. Dropping a 24 dB/reference filter in one buffer is the click
         // this ramp exists to avoid.
         filters.open()
         // Whichever track is *not* the session's is the one ramped away: the
@@ -1815,6 +2559,7 @@ class CrossfadeController(
     private fun leavingOnBail(): ExoPlayer? = if (handedOff) outgoing else incoming
 
     private fun finish() {
+        clearAutoMixVisual()
         val wasTransitioning = phase != Phase.IDLE
         if (phase != Phase.IDLE) {
             Log.d(TAG, "finish from $phase")
@@ -1827,6 +2572,7 @@ class CrossfadeController(
         }
         AppSettings.smartMixInProgress.value = false
         AppSettings.smartMixBlend.value = null
+        clearMixView()
         // Before anything else: a transition that never handed off leaves the
         // outgoing player as the session, and it must not pause at the end of
         // its track for a blend that is not coming.
@@ -1836,11 +2582,12 @@ class CrossfadeController(
         // The echo's dry gain is what silenced the outgoing track, and parking
         // it restores full level: silence the player first so the audio its
         // sink writes before the stop below can never be heard.
-        if (handedOff && render.echo) outgoing?.volume = 0f
+        if (handedOff && lanes.echo) outgoing?.volume = 0f
         filters.open()
         filters.parkEchoes()
         onBlendHeadroom(1f)
-        render = Render()
+        lanes = Lanes()
+        incomingStarted = true
         nudgeUntil = 0L
 
         if (handedOff) {
@@ -1848,14 +2595,11 @@ class CrossfadeController(
             // and owns the queue from here, and the outgoing one is spare.
             incoming?.let {
                 it.volume = 1f
-                // Undoes whatever [begin] stacked on for a beatmatched handoff.
-                // Unconditional and idempotent, so this is correct whether or
-                // not a stretch was ever actually applied. Advanced Automix
-                // walks it back over a few bars instead of in one jump, which
-                // is the tempo lurch a DJ never lets anyone hear.
-                // Repeated beat-by-beat ease steps caused a notch on every beat.
-                // One short protected reset is less audible and cannot pump.
-                setPlaybackSpeedClickless(it, AppSettings.playbackSpeed.value)
+                // Undoes whatever [begin] stacked on for a beatmatched handoff,
+                // walked back a beat at a time over a few bars rather than in
+                // one jump — the tempo lurch a DJ never lets anyone hear. An
+                // unstretched track goes straight to the listener's speed.
+                beginEase(it, incomingPlaybackRate, incomingAnalysis)
             }
             outgoing?.let(::retire)
         } else {
@@ -1874,6 +2618,9 @@ class CrossfadeController(
         outgoing = null
         incoming = null
         handedOff = false
+        // A seek's guard is for the song it was made in: kept through the bail
+        // the seek itself caused, dropped once another song is playing.
+        if (seekTarget?.first != active().currentMediaItem?.mediaId) seekTarget = null
         outgoingItemIndex = C.INDEX_UNSET
         queuedItemCount = 0
         incomingCueTimeMs = 0L
@@ -1903,7 +2650,9 @@ class CrossfadeController(
      */
     private fun retire(player: ExoPlayer) {
         player.stop()
-        player.clearMediaItems()
+        // Keep the retired timeline so the next transition can reuse it when it
+        // still matches the active queue. StandbyQueueTransfer validates every
+        // item before reuse and falls back to a full transfer on any mismatch.
         // This is the next transition's incoming player, and from its handoff
         // the session: a hold left on it would pause every track at its end.
         player.pauseAtEndOfMediaItems = false
@@ -1938,12 +2687,10 @@ class CrossfadeController(
      */
     private val tracks = object : TransitionFilters {
         override fun incoming(lowPassHz: Float, highPassHz: Float) {
-            if (!aimIncoming) return
             if (handedOff) filters.incoming(lowPassHz, highPassHz) else filters.outgoing(lowPassHz, highPassHz)
         }
 
         override fun outgoing(lowPassHz: Float, highPassHz: Float) {
-            if (!aimOutgoing) return
             if (handedOff) filters.outgoing(lowPassHz, highPassHz) else filters.incoming(lowPassHz, highPassHz)
         }
 
@@ -1953,8 +2700,15 @@ class CrossfadeController(
         override fun outgoingLeadMs(): Long =
             if (handedOff) filters.outgoingLeadMs() else filters.incomingLeadMs()
 
+        override fun incomingEq(lowDb: Float, midDb: Float, highDb: Float) {
+            if (handedOff) filters.incomingEq(lowDb, midDb, highDb) else filters.outgoingEq(lowDb, midDb, highDb)
+        }
+
+        override fun outgoingEq(lowDb: Float, midDb: Float, highDb: Float) {
+            if (handedOff) filters.outgoingEq(lowDb, midDb, highDb) else filters.incomingEq(lowDb, midDb, highDb)
+        }
+
         override fun outgoingEcho(delaySeconds: Float, send: Float, dry: Float) {
-            if (!aimOutgoing) return
             if (handedOff) {
                 filters.outgoingEcho(delaySeconds, send, dry)
             } else {
@@ -1964,360 +2718,58 @@ class CrossfadeController(
     }
 
     /**
-     * Which side a ride pass may aim. Both, unless [rideFilters] is evaluating
-     * the style at two different points in the blend — one per side, because
-     * each side's filter runs its own distance ahead of the speaker.
-     */
-    private var aimIncoming = true
-    private var aimOutgoing = true
-
-    /**
-     * Aims the incoming filter at [incomingAt] and the outgoing one at
-     * [outgoingAt]: each the point in the blend its sink is processing *now*,
-     * which is seconds past the point being heard — see
-     * [TransitionFilterProcessor.leadUs]. Driving both off the heard progress,
-     * as this used to, left every filter move seconds late: the incoming track
-     * played its first seconds unfiltered, and the entry filter was still
-     * lifting after the faders had finished.
+     * Rides the style's lanes: the incoming track's at [incomingAt], the
+     * outgoing one's at [outgoingAt] — each the point in the blend its sink
+     * is processing *now*, which is seconds past the point being heard (see
+     * [TransitionFilterProcessor.leadUs]). [outgoingAt] is null while arming,
+     * where the outgoing sink has not reached the blend yet and stays open.
      *
-     * One style pass when the two agree, two masked passes when they don't —
-     * a handful of `pow`s either way. [outgoingAt] is null for the arming
-     * case, where the outgoing sink has not reached the blend yet and must be
-     * left open.
+     * Driven off the same progress as the faders, so a pause parks the
+     * filters, the EQ and the echo exactly where it parks the fade.
      */
-    private fun rideFilters(incomingAt: Float, outgoingAt: Float?) {
-        if (outgoingAt == incomingAt) {
-            rideStyle(incomingAt)
+    private fun rideLanes(incomingAt: Float, outgoingAt: Float?) {
+        rideSide(outgoing = false, incomingAt)
+        if (outgoingAt != null) rideSide(outgoing = true, outgoingAt)
+    }
+
+    private fun rideSide(outgoing: Boolean, x: Float) {
+        val lowPass = lanes.value(outgoing, MixLane.LP, x)
+            .coerceIn(TransitionFilterProcessor.OFF_HZ, TransitionFilterProcessor.OPEN_HZ)
+        val highPass = lanes.value(outgoing, MixLane.HP, x)
+            .coerceIn(TransitionFilterProcessor.OFF_HZ, TransitionFilterProcessor.OPEN_HZ)
+        val low = lanes.value(outgoing, MixLane.LOW, x)
+        val mid = lanes.value(outgoing, MixLane.MID, x)
+        val high = lanes.value(outgoing, MixLane.HIGH, x)
+        if (!outgoing) {
+            tracks.incoming(lowPass, highPass)
+            tracks.incomingEq(low, mid, high)
             return
         }
-        // Incoming first: the few progress-independent branches that open both
-        // filters agree with themselves, and the outgoing pass after this one
-        // then has the last word on its own side.
-        aimOutgoing = false
-        rideStyle(incomingAt)
-        aimOutgoing = true
-        if (outgoingAt == null) return
-        aimIncoming = false
-        rideStyle(outgoingAt)
-        aimIncoming = true
-    }
-
-    /**
-     * Renders the plan's [TransitionStyle] as filtering across the blend.
-     *
-     * The gain curve is the same equal-power pair for every style — this is
-     * what makes them sound different from each other, and it is the whole of
-     * Phase 4. Driven off the same `progress` as the gains so the two stay
-     * locked: a pause parks the filter exactly where it parks the fade.
-     */
-    private fun rideStyle(progress: Float) {
-        when (render.style) {
-            TransitionStyle.DJ_FILTER -> when (render.filterVariant) {
-                FilterTransitionVariant.BASS_HANDOFF -> rideFallbackBassHandoff(progress)
-                FilterTransitionVariant.SWEEP,
-                FilterTransitionVariant.ECHO_RIDE,
-                -> rideFilterSweep(progress)
-            }
-            TransitionStyle.DJ_BLEND ->
-                if (render.bassSwap) rideBassSwap(progress) else rideVocalSeparation(progress)
-            // GAPLESS is an album being played through, where any filtering would
-            // be an edit the record didn't ask for — so it stays open whatever
-            // the material does.
-            TransitionStyle.GAPLESS -> filters.open()
-            // EQUAL_POWER used to be defined the same way: the bottom tier,
-            // reached because the evidence was too weak to justify anything more
-            // opinionated, therefore don't touch the spectrum.
-            //
-            // That conflated two different kinds of evidence. The tier is decided
-            // by tempo and beat confidence; whether both tracks are singing is
-            // measured by a separate model that doesn't depend on either. A pair
-            // can have useless tempo evidence — dropping it to this tier — and a
-            // perfectly good vocal mask on both sides saying they collide. Every
-            // one of those transitions was rendered as a plain crossfade with two
-            // full vocals over each other, because the weak half of the evidence
-            // was silencing the strong half.
-            TransitionStyle.EQUAL_POWER -> rideVocalSeparation(progress)
+        tracks.outgoing(lowPass, highPass)
+        tracks.outgoingEq(low, mid, high)
+        // The echo stage is left alone until the beat that feeds it; from
+        // there the style's gain lane is the dry level, and the repeats ring
+        // on after it.
+        if (lanes.echo && x >= lanes.echoFrom) {
+            tracks.outgoingEcho(lanes.echoSecondsF, lanes.value(true, MixLane.ECHO, x).coerceIn(0f, 1f), lanes.gain(true, x))
         }
-        if (render.echo) rideEchoOut(progress)
     }
-
-    /**
-     * Echo out, over whatever the style did to the outgoing side: that track
-     * stays open — an echo of a muffled signal is only mud — with its low end
-     * handed off on the echo beat, the send opening across the beat before it,
-     * and the dry signal killed on it. After that only the repeats are left,
-     * ringing over the incoming track.
-     *
-     * Left alone before the send opens, so the echo stage is not even engaged
-     * — not a sample touched — until the beat that feeds it.
-     */
-    private fun rideEchoOut(progress: Float) {
-        val p = progress.toDouble()
-        val handover = ((p - (render.echoAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
-        tracks.outgoing(TransitionFilterProcessor.OPEN_HZ, bassCutoff(handover))
-        if (p < render.echoFrom) return
-        val send = if (p >= render.echoAt) 0.0 else (p - render.echoFrom) / (render.echoAt - render.echoFrom)
-        tracks.outgoingEcho(render.echoSecondsF, send.toFloat(), echoDry(progress))
-    }
-
-    /** The outgoing dry level in an echo out: whole until the echo beat, gone a fraction of a beat after. */
-    private fun echoDry(progress: Float): Float =
-        (1.0 - ((progress - render.echoAt) / render.echoKill).coerceIn(0.0, 1.0)).toFloat()
 
     /**
      * How loud the outgoing track actually is at [progress] — uncapped, since
-     * an echo tail runs past the end of the blend — for the headroom trim: its
-     * fader, or with an echo out, where the fader stays up for the repeats and
-     * the chain does the fading, the louder of its dry signal and its repeats.
-     * The repeats sum with a full-level incoming track in the platform mixer
-     * just as a dry signal would.
+     * an echo tail runs past the end of the blend — for the headroom trim and
+     * the mix view: its fader, or with an echo out, where the fader stays up
+     * for the repeats and the chain does the fading, the louder of its dry
+     * signal and its repeats.
      */
-    private fun outgoingLevel(progress: Float, wallSpan: Float): Float {
-        if (!render.echo) return mixFall(progress)
-        val sinceEcho = (progress - render.echoAt.toFloat()) * wallSpan
-        val repeats = if (sinceEcho > 0f) sinceEcho / (render.echoSecondsF * 1000f) else 0f
-        val wet = if (sinceEcho > 0f) ECHO_LEVEL * ECHO_DECAY.pow(repeats) else 0f
-        return maxOf(echoDry(progress), wet)
+    private fun outgoingLevel(progress: Float, wallSpan: Float, style: Lanes = lanes): Float {
+        val dry = style.gain(true, progress)
+        if (!style.echo) return dry
+        val send = style.value(true, MixLane.ECHO, progress.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+        val sinceEcho = (progress - style.echoEndsAt) * wallSpan
+        val tail = if (sinceEcho > 0f) ECHO_LEVEL * ECHO_DECAY.pow(sinceEcho / (style.echoSecondsF * 1000f)) else 0f
+        return maxOf(dry, ECHO_LEVEL * send, tail)
     }
-
-    /**
-     * The minimum intervention: pull two colliding vocals apart, and otherwise
-     * leave the spectrum alone.
-     *
-     * Not a filter ride. [rideFilterSweep] is a *style* — a gesture chosen for a
-     * pair that cannot be blended flat, driving to [FILTER_FLOOR_HZ] and taking
-     * the outgoing track somewhere distant. This is damage control on a pair that
-     * was going to be crossfaded plainly, and it has to stay subtle enough that a
-     * listener notices the absence of the clash rather than the presence of a
-     * filter. So it works the same way — complementary bands, outgoing losing its
-     * top while the incoming enters with its body lifted — over a much shorter
-     * distance, and only as far as the measured collision justifies.
-     *
-     * Zero overlap leaves both sides open, which is exactly what these styles did
-     * before, so nothing changes for a pair that doesn't collide or for either
-     * track lacking a vocal mask.
-     */
-    private fun rideVocalSeparation(progress: Float) {
-        val amount = render.vocalOverlap.coerceIn(0.0, 1.0)
-        if (amount <= 0.0) {
-            filters.open()
-            return
-        }
-        val open = TransitionFilterProcessor.OPEN_HZ.toDouble()
-        // Both endpoints scaled by the collision, so a marginal clash is nudged
-        // and a full one is properly separated, rather than everything getting
-        // the same treatment at different speeds.
-        val floor = glide(open, VOCAL_SEPARATION_FLOOR_HZ, amount)
-        tracks.outgoing(
-            glide(open, floor, progress.toDouble().pow(FILTER_SWEEP_SHAPE)).toFloat(),
-            TransitionFilterProcessor.OFF_HZ,
-        )
-        tracks.incoming(
-            TransitionFilterProcessor.OPEN_HZ,
-            entryHighPass(progress, amount, VOCAL_SEPARATION_HIGH_PASS_HZ, ENTRY_OPEN_BY),
-        )
-    }
-
-    /**
-     * Pulls the outgoing track behind a closing low-pass while the incoming one
-     * arrives with its body lifted out, for a pair too far apart in tempo to
-     * blend flat.
-     *
-     * ## Why both sides are filtered
-     *
-     * The first version filtered only the outgoing track, and squared the
-     * progress so that the sweep was spent almost entirely in the second half.
-     * Both halves of that were wrong for the same reason: at the midpoint the
-     * outgoing cutoff was still at 6.9kHz — wide open across the whole vocal
-     * range — and the incoming track was explicitly set to no filtering at all.
-     * So for the entire first half of every transition, two complete vocals
-     * played over each other at comparable level, and the only thing
-     * distinguishing them was gain. That is what a plain crossfade sounds like,
-     * which is the one thing this is meant not to be.
-     *
-     * What a DJ does instead is hand the midrange over rather than double it:
-     * the outgoing track starts losing its top the moment the blend begins, and
-     * the incoming one enters high-passed — hats and presence only, no vocal
-     * body — opening out as the outgoing track darkens. The two occupy
-     * complementary bands through the middle of the blend and never compete for
-     * the range a voice lives in.
-     *
-     * [FILTER_SWEEP_SHAPE] is what replaces the squaring: front-loaded now, so
-     * the outgoing track's top is gone within the first tenth of the blend
-     * rather than somewhere past the midpoint. What keeps that from gutting the
-     * track being left is [FILTER_FLOOR_HZ] — the ride settles onto a 300Hz bed
-     * and stays there — not restraint in the early travel, which is the part the
-     * listener reads as the transition happening at all.
-     */
-    private fun rideFilterSweep(progress: Float) {
-        val sweep = render.filterSweep.coerceIn(0.0, 1.0)
-        if (sweep <= 0.0) {
-            filters.open()
-            return
-        }
-        // Both ends scaled by [filterSweep], so a partial sweep engages less
-        // sharply *and* stops short of the floor rather than crawling the same
-        // distance more slowly.
-        val open = TransitionFilterProcessor.OPEN_HZ.toDouble()
-        val entry = glide(open, FILTER_ENTRY_HZ, sweep)
-        val floor = glide(open, FILTER_FLOOR_HZ, sweep)
-        val cutoff = glide(entry, floor, progress.toDouble().pow(FILTER_SWEEP_SHAPE))
-        val entryCorner = entryHighPass(
-            progress,
-            sweep,
-            glide(ENTRY_HIGH_PASS_HZ, VOCAL_SAFE_ENTRY_HIGH_PASS_HZ, render.clash),
-            render.vocalEntryOpenBy,
-        )
-        if (!render.advanced) {
-            tracks.outgoing(cutoff.toFloat(), TransitionFilterProcessor.OFF_HZ)
-            tracks.incoming(TransitionFilterProcessor.OPEN_HZ, entryCorner)
-            return
-        }
-        // Two tempi that don't match are two kicks that flam, and the 300Hz bed
-        // keeps the outgoing kick whole. So the low end still changes hands
-        // once, on a beat — only one kick is ever playing.
-        val handover = ((progress - (render.filterSwapAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
-        tracks.outgoing(cutoff.toFloat(), bassCutoff(handover))
-        tracks.incoming(TransitionFilterProcessor.OPEN_HZ, maxOf(entryCorner, bassCutoff(1.0 - handover)))
-    }
-
-    /**
-     * A compact fallback move for unmatched grids: keep the mids recognisable,
-     * remove the two kicks from each other's way, then darken the outgoing deck
-     * as the incoming low end takes over. This is deliberately a different
-     * gesture from the long filter sweep and uses the same two filter stages.
-     */
-    private fun rideFallbackBassHandoff(progress: Float) {
-        val p = progress.toDouble()
-        val handover = ((p - (render.filterSwapAt - render.swapWidth)) / render.swapWidth).coerceIn(0.0, 1.0)
-        val exitAmount = ((p - render.filterSwapAt) / (1.0 - render.filterSwapAt)).coerceIn(0.0, 1.0)
-        val handoffTone = glide(
-            TransitionFilterProcessor.OPEN_HZ.toDouble(),
-            FALLBACK_HANDOFF_FLOOR_HZ,
-            exitAmount.pow(FALLBACK_HANDOFF_SHAPE),
-        )
-        // If timed masks found two singers, start clearing the outgoing vocal
-        // range immediately instead of waiting for the bass exchange.
-        val vocalTone = glide(
-            TransitionFilterProcessor.OPEN_HZ.toDouble(),
-            VOCAL_SEPARATION_FLOOR_HZ,
-            render.clash * p.pow(VOCAL_SAFE_EXIT_SHAPE),
-        )
-        val outgoingTone = minOf(handoffTone, vocalTone).toFloat()
-        val incomingEntry = entryHighPass(
-            progress,
-            1.0,
-            glide(FALLBACK_HANDOFF_ENTRY_HZ, VOCAL_SAFE_ENTRY_HIGH_PASS_HZ, render.clash),
-            render.vocalEntryOpenBy,
-        )
-        tracks.outgoing(outgoingTone, bassCutoff(handover))
-        tracks.incoming(TransitionFilterProcessor.OPEN_HZ, maxOf(incomingEntry, bassCutoff(1.0 - handover)))
-    }
-
-    /**
-     * Where the incoming track's high-pass sits at [progress].
-     *
-     * Rides from [topHz] down to nothing by [openBy] of the fade, so the track
-     * is whole well before it is alone — the filter is there to keep it out of
-     * the outgoing vocal's way during the overlap, not to colour the track the
-     * listener is left with. [amount] scales the whole gesture, so a partial
-     * sweep lifts proportionally less out.
-     *
-     * [ENTRY_SHAPE] is why the descent isn't linear. A geometric glide runs from
-     * [TransitionFilterProcessor.OFF_HZ] to [topHz], and the bottom half of that
-     * range is sub-bass nobody hears a filter in: measured, a plain ride was
-     * down to 123Hz by a third of the way through, which is to say doing nothing
-     * at all for two thirds of the overlap. The exponent spends the travel where
-     * a voice actually is — 772Hz at a sixth of the way in, 436Hz at a third —
-     * and still arrives at fully open on time.
-     */
-    private fun entryHighPass(progress: Float, amount: Double, topHz: Double, openBy: Double): Float {
-        val remaining = (1.0 - progress / openBy).coerceIn(0.0, 1.0)
-        return glide(TransitionFilterProcessor.OFF_HZ.toDouble(), topHz, amount * remaining.pow(ENTRY_SHAPE))
-            .toFloat()
-    }
-
-    /**
-     * Geometric interpolation between two cutoffs: [amount] 0 gives [from], 1
-     * gives [to].
-     *
-     * Geometric rather than linear because pitch is logarithmic — a cutoff
-     * moving in equal Hz steps sounds like it lurches through the bottom of its
-     * range and crawls through the top.
-     */
-    private fun glide(from: Double, to: Double, amount: Double): Double =
-        from * (to / from).pow(amount.coerceIn(0.0, 1.0))
-
-    /**
-     * Hands the low end from one track to the other, once, at the beat the
-     * planner chose.
-     *
-     * Below [BASS_SWAP_HZ] exactly one track is present at any instant: the
-     * incoming track arrives with its low end lifted out, and takes it over as
-     * the outgoing track's is lifted in turn. Ramped over [BASS_SWAP_WIDTH] of
-     * the fade rather than switched, because a 24 dB/octave filter appearing in
-     * one buffer is a transient of its own.
-     *
-     * The midrange is handled far more lightly than in [rideFilterSweep] but is
-     * no longer left alone, which it was. This style is chosen for pairs that
-     * are beat-matched and close in tempo, so the two tracks are *meant* to
-     * sound simultaneous — but "simultaneous" and "two lead vocals at once" are
-     * not the same thing, and only the bass was ever being separated. So the
-     * incoming track still enters with its body lifted, over a shorter window
-     * and from a lower corner, and the outgoing track loses its top in the last
-     * half, where it is already quiet enough that the change reads as it
-     * receding rather than as an effect.
-     */
-    private fun rideBassSwap(progress: Float) {
-        // 0 before the swap window, 1 after it: how much of the low end has
-        // changed hands. Classically a window centred on the swap; advanced,
-        // half a beat that ends on it, so the new kick arrives on the one.
-        val handover = ((progress - render.swapFrom) / render.swapWidth).coerceIn(0.0, 1.0)
-        // The incoming track's own low end is already being held out by the
-        // swap, so whichever corner sits higher is the one doing the work.
-        // Scaled up by however much the two are actually singing over each other.
-        // A blend is chosen for pairs on a shared grid, which is the case where
-        // nothing about the arrangement separates two lead vocals — they sit in
-        // the same bar and the same range for the whole overlap — so the fixed
-        // corner that was here handled a marginal collision and a head-on one
-        // identically. At full collision the entry corner reaches
-        // [BLEND_ENTRY_CLASH_HIGH_PASS_HZ] and holds longer.
-        val clash = render.vocalOverlap.coerceIn(0.0, 1.0)
-        val entry = maxOf(
-            bassCutoff(1.0 - handover),
-            entryHighPass(
-                progress,
-                1.0,
-                glide(BLEND_ENTRY_HIGH_PASS_HZ, BLEND_ENTRY_CLASH_HIGH_PASS_HZ, clash),
-                render.blendEntryOpenBy,
-            ),
-        )
-        tracks.incoming(TransitionFilterProcessor.OPEN_HZ, entry)
-        tracks.outgoing(blendExitLowPass(progress, clash), bassCutoff(handover))
-    }
-
-    /**
-     * The outgoing track's low-pass through a beat-matched blend: open until
-     * [BLEND_EXIT_FROM], then closing to [BLEND_EXIT_LOW_PASS_HZ] by the end.
-     *
-     * Deliberately shallow. Enough to take the air and the sibilance off a voice
-     * that is on its way out, so it stops competing with the one arriving;
-     * nowhere near the [FILTER_FLOOR_HZ] that [rideFilterSweep] drives to, which
-     * would contradict the reason this style was chosen.
-     *
-     * [clash] both starts it earlier and takes it further, because "shallow" is
-     * the right default and the wrong answer for two choruses landing together.
-     */
-    private fun blendExitLowPass(progress: Float, clash: Double): Float {
-        val from = render.blendExitFrom
-        val amount = ((progress - from) / (1.0 - from)).coerceIn(0.0, 1.0)
-        val floor = glide(BLEND_EXIT_LOW_PASS_HZ, BLEND_EXIT_CLASH_LOW_PASS_HZ, clash)
-        return glide(TransitionFilterProcessor.OPEN_HZ.toDouble(), floor, amount).toFloat()
-    }
-
-    /** [amount] 0 leaves the low end alone; 1 lifts it out entirely. */
-    private fun bassCutoff(amount: Double): Float =
-        glide(TransitionFilterProcessor.OFF_HZ.toDouble(), BASS_SWAP_HZ, amount).toFloat()
 
     /**
      * Whether the transition in flight is doing something a plain crossfade
@@ -2331,83 +2783,16 @@ class CrossfadeController(
      * 0:00, fading equal-power — which is indistinguishable from what the app
      * did before Automix existed and would be a lie to advertise.
      */
-    private fun isRealMix(): Boolean = smartFadeActive && (
-        render.style == TransitionStyle.DJ_BLEND ||
-            render.style == TransitionStyle.DJ_FILTER ||
+    private fun isRealMix(): Boolean = smartFadeActive && lanes.style.id != MixStyleId.SEAM && (
+        lanes.style.id != MixStyleId.CROSSFADE ||
             incomingCueTimeMs > 0L ||
             incomingPlaybackRate != 1.0 ||
             outgoingPlaybackRate != 1.0
         )
 
-    /** Equal-power pair: [riseGain]² + [fallGain]² = 1, so the blend never dips. */
-    private fun riseGain(progress: Float): Float =
-        sin(progress.coerceIn(0f, 1f) * PI.toFloat() / 2f)
-
+    /** The equal-power fall, for the sleep fade-out and a bail. */
     private fun fallGain(progress: Float): Float =
         cos(progress.coerceIn(0f, 1f) * PI.toFloat() / 2f)
-
-    /**
-     * The incoming fader for the blend in flight. Classic Automix — and every
-     * non-DJ style — is the equal-power [riseGain]. Advanced, each style gets
-     * the curve a DJ would ride it on, with the filters doing the separating:
-     *  - a bass-swap blend has the incoming fader fully up by the swap
-     *    ("both faders up"), backed off toward equal power as far as the two
-     *    vocals collide;
-     *  - a filter ride brings it up a little early, behind its high-pass.
-     *
-     * [headroomFor] keeps two faders at full from summing past full scale.
-     */
-    private fun mixRise(progress: Float): Float {
-        if (!render.advanced) return riseGain(progress)
-        val styled = when (render.style) {
-            TransitionStyle.DJ_BLEND ->
-                if (render.bassSwap) held(riseGain(progress), riseGain(progress / render.swapAtF)) else riseGain(progress)
-            TransitionStyle.DJ_FILTER -> when (render.filterVariant) {
-                FilterTransitionVariant.BASS_HANDOFF -> riseGain(progress / render.filterSwapAtF)
-                FilterTransitionVariant.ECHO_RIDE -> riseGain(progress.pow(ECHO_RIDE_RISE_SHAPE))
-                FilterTransitionVariant.SWEEP -> riseGain(progress.pow(FILTER_RISE_SHAPE))
-            }
-            else -> riseGain(progress)
-        }
-        val vocalSafe = riseGain(progress.pow(VOCAL_SAFE_RISE_SHAPE))
-        return styled + (vocalSafe - styled) * render.clash.toFloat()
-    }
-
-    /**
-     * The outgoing fader, [mixRise]'s partner: held at full until the bass
-     * swap in a blend and pulled after it, held longer in a filter ride where
-     * the closing low-pass is already taking it away.
-     */
-    private fun mixFall(progress: Float): Float {
-        if (!render.advanced) return fallGain(progress)
-        // The fader carries the repeats too, so an echo out leaves it up and
-        // fades the dry signal in the chain instead — see [rideEchoOut].
-        if (render.echo) return 1f
-        val styled = when (render.style) {
-            TransitionStyle.DJ_BLEND -> {
-                if (!render.bassSwap) {
-                    fallGain(progress)
-                } else {
-                    val swap = render.swapAtF
-                    held(fallGain(progress), if (progress <= swap) 1f else fallGain((progress - swap) / (1f - swap)))
-                }
-            }
-            TransitionStyle.DJ_FILTER -> when (render.filterVariant) {
-                FilterTransitionVariant.BASS_HANDOFF -> {
-                    val swap = render.filterSwapAtF
-                    if (progress <= swap) 1f else fallGain((progress - swap) / (1f - swap))
-                }
-                FilterTransitionVariant.ECHO_RIDE -> fallGain(progress.pow(ECHO_RIDE_FALL_SHAPE))
-                FilterTransitionVariant.SWEEP -> fallGain(progress.pow(FILTER_FALL_SHAPE))
-            }
-            else -> fallGain(progress)
-        }
-        val vocalSafe = fallGain(progress.pow(VOCAL_SAFE_FALL_SHAPE))
-        return styled + (vocalSafe - styled) * render.clash.toFloat()
-    }
-
-    /** [dj] as far as [Render.holdFaders] allows, the rest of the way back toward [plain]. */
-    private fun held(plain: Float, dj: Float): Float = plain + (dj - plain) * render.holdFaders
 
     // ---- Phase lock ---------------------------------------------------------
 
@@ -2556,6 +2941,9 @@ class CrossfadeController(
      * the tempo moving — so the length follows the stretch: a 10% speed-up
      * comes off over 14 beats, a 3% one over 4. One speed change per beat, not
      * per tick: each is a real change to the audio path.
+     *
+     * Plain speed changes, like [rampOutgoing]'s, not [setPlaybackSpeedClickless]:
+     * its gain notch on every beat was the audible part, heard as a pump.
      */
     private fun beginEase(player: ExoPlayer, rate: Double, analysis: TrackAnalysis) {
         val stretch = rate - 1.0
@@ -2576,7 +2964,7 @@ class CrossfadeController(
         easeNextAtMs = player.currentPosition + easeStepMs
         easing = player
         // Drops any phase-lock nudge still in flight back onto the plain stretch.
-        setPlaybackSpeedClickless(player, (AppSettings.playbackSpeed.value * rate).toFloat())
+        player.setPlaybackSpeed((AppSettings.playbackSpeed.value * rate).toFloat())
     }
 
     /**
@@ -2592,7 +2980,7 @@ class CrossfadeController(
         if (player !== active() ||
             player.currentMediaItemIndex != easeItemIndex ||
             position < easeNextAtMs - 2 * easeStepMs ||
-            ListenTogether.state.value.inParty
+            mixingHeld()
         ) {
             endEase()
             return
@@ -2600,10 +2988,11 @@ class CrossfadeController(
         if (position < easeNextAtMs) return
         easeRate -= easeStep
         if (abs(easeRate - 1.0) < EASE_DONE) {
-            endEase()
+            // The last step, the same size as the others.
+            endEase(clickless = false)
             return
         }
-        setPlaybackSpeedClickless(player, (AppSettings.playbackSpeed.value * easeRate).toFloat())
+        player.setPlaybackSpeed((AppSettings.playbackSpeed.value * easeRate).toFloat())
         easeNextAtMs += easeStepMs
     }
 
@@ -2676,10 +3065,8 @@ class CrossfadeController(
     }
 
     /** See [onBlendHeadroom]. */
-    private fun headroomFor(incomingGain: Float, outgoingGain: Float): Float {
-        val sum = incomingGain + outgoingGain
-        return if (sum <= 1f) 1f else 1f / kotlin.math.sqrt(sum)
-    }
+    private fun headroomFor(incomingGain: Float, outgoingGain: Float): Float =
+        crossfadeHeadroom(incomingGain, outgoingGain)
 
     // There is deliberately no second, equal-gain pair here any more. It existed
     // for the handoff of a track from one player to the other, where the two
@@ -2689,15 +3076,50 @@ class CrossfadeController(
     // equal-power is right everywhere.
 
     private companion object {
+        /** How much of each track either side of the overlap the mix popup shows, as a fraction of the overlap. */
+        const val MIX_VIEW_CONTEXT = 0.24
+
+        /** Waveform columns per second of audio in the mix popup, and a ceiling for very long windows. */
+        const val MIX_WAVE_BINS_PER_SECOND = 40.0
+        const val MIX_WAVE_MAX_BINS = 3_000
+
+        /** How far ahead of a transition its waveforms start decoding. */
+        const val MIX_PREFETCH_MS = 30_000L
+
+        /** How often a paused track's seek-bar marker is re-planned. */
+        const val PAUSED_MARKER_STEP_MS = 1_000L
+
+        /** Extra decoded either side of the popup's own window, for a plan that shifts before it arms. */
+        const val MIX_PREFETCH_PAD_SECONDS = 3.0
+
+        /** Points the mix popup's fader lines are sampled at. */
+        const val MIX_VIEW_FADER_POINTS = 64
+
+        /** How long a waveform that failed to decode is left before it is tried again. */
+        const val MIX_WAVE_RETRY_MS = 5_000L
+
+        /** How long the popup's preview outlives the last plan that laid it out. */
+        const val MIX_PREVIEW_STALE_MS = 1_500L
+
         const val TAG = "BitChordCrossfade"
 
         /**
-         * Used only before a pair has been analysed, or when the evidence is
-         * too weak for more than a plain fade — see [considerSmartTransition].
-         * Once real analysis lands, the overlap is sized from tempo and
-         * structure instead and this is never read.
+         * How far ahead of the playhead a plan may start the blend: enough for
+         * the standby to arm, well under [ARM_LEAD_MS] so arming still fires.
          */
-        const val DEFAULT_SMART_FALLBACK_SECONDS = 6.0
+        const val PLAN_LEAD_SEC = 1.0
+
+        /** The longest blend Automix plans, in bars, as on the desktop. */
+        const val AUTOMIX_MAX_BARS = 16
+
+        /** A seek leaving less than this of the song: no mix, a gapless join at its end. */
+        const val SEEK_TOO_LATE_SEC = 10.0
+
+        /** A mix that would start this soon after where the listener seeked to: a gapless join instead. */
+        const val SEEK_GUARD_SEC = 10.5
+
+        /** The session never moves to an incoming song before it has played a little of the blend. */
+        const val HANDOFF_AFTER_START = 0.05f
 
         /** Ramp used when a fade is interrupted. */
         const val BAIL_MS = 120L
@@ -2758,90 +3180,6 @@ class CrossfadeController(
          * a missed crossfade rather than a broken one.
          */
         const val ARM_TIMEOUT_MS = 12_000L
-
-        /**
-         * Where the outgoing low-pass sits the instant a filter ride begins.
-         *
-         * The ride used to start from [TransitionFilterProcessor.OPEN_HZ] and
-         * travel down, which meant the first stretch of every transition was
-         * spent crossing a range nobody can hear a filter in: a tenth of the way
-         * through the fade the cutoff was still at 17.5kHz, indistinguishable
-         * from no filter at all, and the ride only became audible around the
-         * midpoint. Engaging here instead — above the fundamentals of everything
-         * but cymbals, so what goes first is air and shimmer — is what makes the
-         * gesture read as a hand landing on the filter the moment the blend
-         * starts, rather than something remembered late.
-         *
-         * 9kHz was the first attempt at that and still read as late by ear: it
-         * is above everything but cymbals, so engaging there takes the air off
-         * and nothing else, and the outgoing vocal — the thing actually clashing
-         * — was untouched until the sweep had travelled most of the way down.
-         * 7kHz is inside the presence range, so the gesture is audible on the
-         * voice itself from the first instant.
-         */
-        const val FILTER_ENTRY_HZ = 7_000.0
-
-        /**
-         * The bottom of a filter ride. Below a few hundred hertz a track stops
-         * reading as "further away" and starts reading as "broken", which is not
-         * the impression a transition should leave of the song being left.
-         */
-        const val FILTER_FLOOR_HZ = 300.0
-
-        /**
-         * Where the low end is considered to end. Around the fundamental of a
-         * bass guitar's upper register, and the usual corner on a mixer's bass
-         * kill — high enough to clear the kick and the sub, low enough to leave
-         * the body of the vocal alone.
-         */
-        const val BASS_SWAP_HZ = 200.0
-
-        /** How much of the fade the low end takes to change hands. */
-        const val BASS_SWAP_WIDTH = 0.10
-
-        // ---- Advanced Automix ----------------------------------------------
-
-        /**
-         * Advanced: the low end changes hands over this many beats, ending on
-         * the swap beat. Half a beat is a hand on the EQ, not a kill switch —
-         * long enough that the 24 dB/octave corner moving is no click, short
-         * enough that the two kicks never play together.
-         */
-        const val SWAP_BEATS = 0.5
-
-        /** Where a filter ride hands its low end over, before bar-snapping. */
-        const val FILTER_BASS_SWAP_AT = 0.5
-
-        /**
-         * Filter-ride fader shapes, as exponents on progress. Above 1 holds the
-         * outgoing fader up longer, since the closing low-pass is already
-         * taking it away; below 1 brings the incoming one up a little early
-         * behind its high-pass.
-         */
-        const val FILTER_FALL_SHAPE = 1.6f
-        const val FILTER_RISE_SHAPE = 0.8f
-
-        /** Alternate fallback: a quick bass exchange followed by a shallow exit filter. */
-        const val FALLBACK_HANDOFF_ENTRY_HZ = 900.0
-        const val FALLBACK_HANDOFF_FLOOR_HZ = 1_600.0
-        const val FALLBACK_HANDOFF_SHAPE = 0.8
-
-        /** Vocal-aware fallback: keep the arriving lead out until the outgoing lead has cleared. */
-        const val VOCAL_SAFE_ENTRY_HIGH_PASS_HZ = 2_400.0
-        const val VOCAL_SAFE_ENTRY_OPEN_BY = 0.78
-        const val VOCAL_SAFE_EXIT_SHAPE = 0.55
-        const val VOCAL_SAFE_RISE_SHAPE = 1.65f
-        const val VOCAL_SAFE_FALL_SHAPE = 0.65f
-
-        /** Echo personality keeps both decks recognisable until its decisive fader pull. */
-        const val ECHO_RIDE_RISE_SHAPE = 0.7f
-        const val ECHO_RIDE_FALL_SHAPE = 1.35f
-
-        /**
-         * An echo out's dry signal is killed over this much of a beat: short
-         * enough to read as the fader being pulled, long enough not to click.
-         */
-        const val ECHO_KILL_BEATS = 0.25
 
         /**
          * The echo's first repeat against the dry level, and what each repeat
@@ -2909,171 +3247,6 @@ class CrossfadeController(
         const val SPEED_CHANGE_EPSILON = 0.0001f
 
         /**
-         * Shape of the outgoing low-pass against fade progress, between
-         * [FILTER_ENTRY_HZ] and [FILTER_FLOOR_HZ].
-         *
-         * Was 2.0 — squared — which left the cutoff at 6.9kHz at the midpoint,
-         * so the outgoing vocal went untouched through the whole first half of
-         * every transition. Then 1.3, which was still back-loaded: the exponent
-         * held the cutoff near its entry point through the opening of the fade,
-         * which is precisely where the two vocals overlap at comparable level.
-         *
-         * Below 1 now, so the ride is front-loaded — steepest at the start,
-         * flattening as it approaches the floor. That is the shape of the gesture
-         * being imitated: a hand moves a filter knob fast and then eases it in,
-         * not the reverse. The old worry that a fast cutoff takes the outgoing
-         * track out prematurely is answered by [FILTER_FLOOR_HZ] rather than by
-         * the exponent — the ride bottoms out at 300Hz, which is still a present
-         * bed under the incoming track, not silence.
-         *
-         * Crosses 5kHz — about where a low-pass becomes plainly audible on a
-         * full-range mix — a twentieth of the way into the fade, against a
-         * quarter of the way at 1.3. Lands at 3.8kHz a tenth of the way in,
-         * 2.6kHz at a fifth, 1.0kHz at the midpoint.
-         */
-        const val FILTER_SWEEP_SHAPE = 0.75
-
-        /**
-         * Where the incoming track's high-pass starts on a filter ride.
-         *
-         * Above the fundamental range of most voices and the body of a snare, so
-         * what arrives first is presence and percussion — enough to hear a track
-         * coming and lock onto its groove, not enough for a second lead vocal.
-         *
-         * 700Hz was that corner while the outgoing sweep was gentler. It no longer
-         * is: the sweep engages at [FILTER_ENTRY_HZ] and is down to 4kHz a tenth
-         * of the way in, so a 700Hz entry left the two tracks sharing very nearly
-         * three octaves — and sharing them from 529Hz up, which is exactly where a
-         * lead vocal's fundamentals sit. 1.2kHz takes about an octave off the
-         * bottom of that shared band, and it is the octave the collision actually
-         * happens in. What is left of the outgoing track then sits *under* the
-         * arriving one rather than inside it, which is what makes the incoming
-         * track read as a layer landing on top of a darkening one instead of a
-         * second voice in the same space.
-         */
-        const val ENTRY_HIGH_PASS_HZ = 1_200.0
-
-        /**
-         * How far into the fade the incoming track is fully open again.
-         *
-         * Comfortably before the end: past this point the outgoing track is deep
-         * into its own sweep and quiet with it, so there is nothing left to keep
-         * out of the way of, and anything still filtered here would just be the
-         * new track arriving wrong.
-         */
-        const val ENTRY_OPEN_BY = 0.6
-
-        /**
-         * Shape of the incoming high-pass's descent; see [entryHighPass].
-         *
-         * Below 1 so the corner lingers in the range a voice occupies instead of
-         * dropping straight through it into sub-bass, where a high-pass is
-         * inaudible and the clash this exists to prevent is already back.
-         *
-         * 0.35 rather than 0.45 for more of the same, and the effect compounds
-         * across the overlap rather than being a flat offset: on a filter ride the
-         * corner sits a fourteenth higher a tenth of the way in, a quarter higher
-         * at three tenths, a third higher at four. So the hold is back-loaded into
-         * the middle of the blend — where both tracks are near equal gain and the
-         * collision is at its worst — and what gets given up in exchange is the
-         * bottom of the descent, which is a few hundred hertz of sub-bass nobody
-         * hears a high-pass leave. The release into the last of [ENTRY_OPEN_BY] is
-         * correspondingly more of an event, which is the point: the arriving track
-         * opening out is the moment the listener is meant to notice.
-         */
-        const val ENTRY_SHAPE = 0.35
-
-        /**
-         * How far [rideVocalSeparation] closes the outgoing track's top at a
-         * full collision.
-         *
-         * Well above [FILTER_FLOOR_HZ]'s 300Hz, because this fires on pairs that
-         * were going to be crossfaded plainly and the intent is to stop two
-         * voices competing, not to send one of them into another room. 1.6kHz is
-         * below the presence and sibilance a lead vocal is picked out by, and
-         * above enough of its body that the track still reads as itself.
-         */
-        const val VOCAL_SEPARATION_FLOOR_HZ = 1_600.0
-
-        /**
-         * Where the incoming track's high-pass starts in [rideVocalSeparation].
-         *
-         * Lower than [ENTRY_HIGH_PASS_HZ]'s 1.2kHz, for the same reason the floor
-         * is higher: on a plain crossfade the arriving track has no filter
-         * gesture to explain itself with, so it has to sound like it fades in
-         * normally. 700Hz clears the body of a voice while leaving its lower
-         * harmonics, which is enough to stop it fighting the outgoing lead.
-         *
-         * Was 450Hz, which fit that description on paper and was mostly inaudible
-         * in practice: a fifth of the way in it was already down to 268Hz, doing
-         * nothing about a collision the vocal model had reported at full strength.
-         * 700Hz is the corner a filter ride itself used to open at, so it is a
-         * known-restrained one rather than a new guess — and keeping this style a
-         * clear step below that one leaves the two ranked the way their tiers are.
-         */
-        const val VOCAL_SEPARATION_HIGH_PASS_HZ = 700.0
-
-        /**
-         * [ENTRY_HIGH_PASS_HZ]'s counterpart for a beat-matched blend: lower, and
-         * briefer.
-         *
-         * Was 320Hz, which the bass swap almost entirely swallowed. The incoming
-         * track is already high-passed at [BASS_SWAP_HZ] until the low end changes
-         * hands and [rideBassSwap] takes whichever corner is higher, so a 320Hz
-         * entry was only above that floor for the first sixth of the blend, and
-         * only ever by a little. 520Hz gives the arriving track an entry gesture
-         * that outlives the bass kill — clear of it until nearly three tenths in —
-         * rather than one hiding inside it.
-         */
-        const val BLEND_ENTRY_HIGH_PASS_HZ = 520.0
-
-        /** [ENTRY_OPEN_BY]'s counterpart for a beat-matched blend. */
-        const val BLEND_ENTRY_OPEN_BY = 0.45
-
-        /**
-         * Where [BLEND_ENTRY_HIGH_PASS_HZ] and [BLEND_ENTRY_OPEN_BY] go at a full
-         * vocal collision: a corner high enough to hold the arriving voice's body
-         * out, held for most of the blend rather than a third of it.
-         *
-         * Still short of [ENTRY_HIGH_PASS_HZ]'s filter-ride treatment. The two
-         * tracks are on a shared grid and meant to sound simultaneous; the aim is
-         * to stop the two leads occupying one band, not to hide either of them.
-         *
-         * Tracks [BLEND_ENTRY_HIGH_PASS_HZ] upward — 620Hz to 950Hz — so how hard
-         * the two are singing over each other stays the thing that separates a
-         * marginal collision from a head-on one, rather than both converging on
-         * whatever the bass kill was already doing.
-         */
-        const val BLEND_ENTRY_CLASH_HIGH_PASS_HZ = 950.0
-        const val BLEND_ENTRY_CLASH_OPEN_BY = 0.7
-
-        /** Where [BLEND_EXIT_FROM] and [BLEND_EXIT_LOW_PASS_HZ] go at a full collision. */
-        const val BLEND_EXIT_CLASH_FROM = 0.12
-        const val BLEND_EXIT_CLASH_LOW_PASS_HZ = 1_100.0
-
-        /**
-         * Where the outgoing track starts losing its top on a beat-matched
-         * blend.
-         *
-         * Was 0.5, which left the outgoing track completely unfiltered for the
-         * whole first half — the same "remembered late" complaint that
-         * [FILTER_ENTRY_HZ] answers on a filter ride, in the one style where
-         * both tracks are at their most similar and so most likely to clash.
-         * Brought forward rather than to zero: a beat-matched blend is chosen
-         * because the two tracks are meant to sound simultaneous, and opening
-         * with the outgoing one already darkened would defeat that.
-         */
-        const val BLEND_EXIT_FROM = 0.3
-
-        /**
-         * Where that low-pass lands by the end of the blend. High enough that the
-         * track is still plainly itself — this style is chosen for pairs meant to
-         * sound simultaneous — and low enough to take the sibilance off a voice
-         * that is leaving.
-         */
-        const val BLEND_EXIT_LOW_PASS_HZ = 2_200.0
-
-        /**
          * Where in the blend the session moves to the incoming track: halfway,
          * which with an equal-power curve is the instant the two are equally
          * loud and the incoming one takes over.
@@ -3115,3 +3288,32 @@ class CrossfadeController(
         const val BAIL_STEP_MS = 15L
     }
 }
+
+/**
+ * Shared trim for two tracks overlapping.
+ *
+ * Equal-power faders assume uncorrelated material. DJ bass-swap curves can
+ * hold both faders at 1.0, and correlated bass then sums coherently, so
+ * `1/sqrt(sum)` still permits ~1.19 full scale and hard clipping. Dividing by
+ * the gain sum guarantees the pair cannot exceed full scale for any
+ * correlation; it costs at most the extra trim at the overlap.
+ */
+internal fun crossfadeHeadroom(incomingGain: Float, outgoingGain: Float): Float {
+    val sum = incomingGain.coerceAtLeast(0f) + outgoingGain.coerceAtLeast(0f)
+    return if (sum <= 1f) 1f else 1f / sum
+}
+
+/**
+ * A queue replacement or seek changes what the incoming item is, so the standby
+ * copy is no longer a valid tail and the blend must be dropped. AutoPlay's
+ * append does not change the playing item and is reconciled instead.
+ */
+internal fun shouldBailOnTransition(reason: Int): Boolean =
+    reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
+        reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+
+/** True when the transition would pair the current item with itself. */
+internal fun isSelfTransition(currentIndex: Int, nextIndex: Int): Boolean = currentIndex == nextIndex
+
+/** Whether any surface can show a mix waveform, making prefetch worthwhile. */
+internal fun shouldPrefetchMixWaves(view: Any?, preview: Any?): Boolean = view != null || preview != null

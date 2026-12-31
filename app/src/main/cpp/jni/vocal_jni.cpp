@@ -38,12 +38,13 @@ extern "C" {
 // mirroring the planar layout the front end wants and avoiding a deinterleave
 // on either side of the boundary.
 JNIEXPORT jfloatArray JNICALL
-Java_com_music_bitchord_playback_smart_VocalSpectrogram_nativeCompute(
+Java_com_music_astrotune_playback_smart_VocalSpectrogram_nativeCompute(
     JNIEnv* env,
     jclass /* clazz */,
     jfloatArray left,
     jfloatArray right,
     jdouble sample_rate) {
+  if (left == nullptr || right == nullptr) return nullptr;
   const jsize left_count = env->GetArrayLength(left);
   const jsize right_count = env->GetArrayLength(right);
 
@@ -66,25 +67,25 @@ Java_com_music_bitchord_playback_smart_VocalSpectrogram_nativeCompute(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_music_bitchord_playback_smart_VocalSpectrogram_nativeBins(
+Java_com_music_astrotune_playback_smart_VocalSpectrogram_nativeBins(
     JNIEnv* /* env */, jclass /* clazz */) {
   return static_cast<jint>(bitchord::smart::kVocalSpectrogramBins);
 }
 
 JNIEXPORT jdouble JNICALL
-Java_com_music_bitchord_playback_smart_VocalSpectrogram_nativeSampleRate(
+Java_com_music_astrotune_playback_smart_VocalSpectrogram_nativeSampleRate(
     JNIEnv* /* env */, jclass /* clazz */) {
   return bitchord::smart::kVocalSpectrogramSampleRate;
 }
 
 JNIEXPORT jint JNICALL
-Java_com_music_bitchord_playback_smart_VocalSpectrogram_nativeHop(
+Java_com_music_astrotune_playback_smart_VocalSpectrogram_nativeHop(
     JNIEnv* /* env */, jclass /* clazz */) {
   return static_cast<jint>(bitchord::smart::kVocalSpectrogramHop);
 }
 
 JNIEXPORT jint JNICALL
-Java_com_music_bitchord_playback_smart_VocalSpectrogram_nativeFftSize(
+Java_com_music_astrotune_playback_smart_VocalSpectrogram_nativeFftSize(
     JNIEnv* /* env */, jclass /* clazz */) {
   return static_cast<jint>(bitchord::smart::kVocalSpectrogramFft);
 }

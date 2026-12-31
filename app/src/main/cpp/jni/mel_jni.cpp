@@ -39,12 +39,17 @@ extern "C" {
 // because the caller decodes at whatever rate the container carries and only
 // then knows what conversion is needed.
 JNIEXPORT jfloatArray JNICALL
-Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeResample(
+Java_com_music_astrotune_playback_smart_MelSpectrogram_nativeResample(
     JNIEnv* env,
     jclass /* clazz */,
     jfloatArray samples,
     jdouble input_rate,
     jdouble output_rate) {
+  // Guarded like nativeCompute above: GetArrayLength on a null array is
+  // undefined behaviour, and "Kotlin says it is non-null" is a promise about
+  // Kotlin callers, not about a reflective or JNI-side one. A null here used to
+  // crash the process rather than return an empty conversion.
+  if (samples == nullptr) return nullptr;
   const jsize count = env->GetArrayLength(samples);
   std::vector<float> input(static_cast<size_t>(count));
   if (count > 0) {
@@ -70,11 +75,12 @@ Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeResample(
 // than one padded frame). The caller derives the frame count by dividing, so
 // no second return value is needed.
 JNIEXPORT jfloatArray JNICALL
-Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeCompute(
+Java_com_music_astrotune_playback_smart_MelSpectrogram_nativeCompute(
     JNIEnv* env,
     jclass /* clazz */,
     jfloatArray samples,
     jdouble sample_rate) {
+  if (samples == nullptr) return nullptr;
   const jsize count = env->GetArrayLength(samples);
   std::vector<float> input(static_cast<size_t>(count));
   if (count > 0) {
@@ -98,21 +104,21 @@ Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeCompute(
 // The mel band count is part of the model contract rather than a choice, so
 // it is read from the header instead of being duplicated in Kotlin.
 JNIEXPORT jint JNICALL
-Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeMelCount(
+Java_com_music_astrotune_playback_smart_MelSpectrogram_nativeMelCount(
     JNIEnv* /* env */,
     jclass /* clazz */) {
   return static_cast<jint>(bitchord::smart::kBeatSpectrogramMels);
 }
 
 JNIEXPORT jdouble JNICALL
-Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeSampleRate(
+Java_com_music_astrotune_playback_smart_MelSpectrogram_nativeSampleRate(
     JNIEnv* /* env */,
     jclass /* clazz */) {
   return bitchord::smart::kBeatSpectrogramSampleRate;
 }
 
 JNIEXPORT jint JNICALL
-Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeHop(
+Java_com_music_astrotune_playback_smart_MelSpectrogram_nativeHop(
     JNIEnv* /* env */,
     jclass /* clazz */) {
   return static_cast<jint>(bitchord::smart::kBeatSpectrogramHop);
