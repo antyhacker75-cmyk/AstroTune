@@ -21,7 +21,8 @@ type PartyState = {
 };
 type PartySummary = {
   code: string; host: string; users: number; messages: number; hostOnly: boolean;
-  nowPlaying: string; artwork: string; updatedAtMs: number;
+  nowPlaying: string; artwork: string; progress: number; duration: number;
+  isPlaying: boolean; updatedAtMs: number;
 };
 interface Env {
   PARTIES: DurableObjectNamespace<PartyRoom>;
@@ -187,11 +188,17 @@ function partyWire(p: PartyState) {
 }
 function summary(p: PartyState): PartySummary {
   const host = p.members.find((m) => m.isHost);
+  const now = Date.now();
+  const duration = p.playback.track?.durationMs || 0;
+  const rawProgress = p.playback.isPlaying
+    ? p.playback.positionMs + Math.max(0, now - p.playback.anchorMs)
+    : p.playback.positionMs;
   return {
     code: p.code, host: host?.displayName || "Unknown host", users: p.members.length,
     messages: p.messageCount, hostOnly: p.hostOnlyControl,
     nowPlaying: p.playback.track?.title || "", artwork: p.playback.track?.thumbnailUrl || "",
-    updatedAtMs: Date.now(),
+    progress: duration > 0 ? Math.min(rawProgress, duration) : rawProgress,
+    duration, isPlaying: p.playback.isPlaying, updatedAtMs: now,
   };
 }
 async function updateDirectory(env: Env, operation: "upsert" | "remove", value: PartySummary | string) {
