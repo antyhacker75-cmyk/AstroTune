@@ -188,6 +188,23 @@ export default {
         }
         }
       }
+    } else if (url.pathname.startsWith("/ws/parties/") && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
+      const wsMatch = url.pathname.match(/^\/ws\/parties\/([^/]+)$/);
+      if (!wsMatch) response = error(404, "not_found", "WebSocket route not found.");
+      else {
+        let code = "";
+        try { code = normalizeCode(decodeURIComponent(wsMatch[1])); } catch { code = ""; }
+        if (code.length !== 6) response = error(404, "no_such_party", "No party with that code.");
+        else {
+          const id = env.PARTIES.idFromName(code);
+          const headers = new Headers(request.headers);
+          response = await env.PARTIES.get(id).fetch("https://party.internal/websocket", {
+            method: "GET", headers,
+          });
+          // A 101 response must be returned directly; rebuilding it breaks the WebSocket.
+          return response;
+        }
+      }
     } else {
       const match = url.pathname.match(/^\/api\/parties\/([^/]+)(?:\/(join|preview|leave))?$/);
       if (match) {
@@ -219,6 +236,204 @@ export default {
 
 export class PartyDirectory extends DurableObject<Env> {
   private readonly key = "active-party-summaries";
+
+  private broadcast(p: PartyState, frame: unknown, skipMemberId = "") {
+    const payload = JSON.stringify(frame);
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as { memberId?: string } | null;
+      if (attachment?.memberId && attachment.memberId !== skipMemberId) {
+        try { ws.send(payload); } catch { /* closed socket */ }
+      }
+    }
+  }
+  private stateFrame(p: PartyState) {
+    return { type: "state", playback: playbackWire(p.playback, Date.now()), serverMs: Date.now() };
+  }
+  private queueFrame(p: PartyState) {
+    return { type: "queue", queue: { seq: p.playback.queueSeq, index: p.playback.queueIndex, items: p.playback.queue } };
+  }
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    if (typeof message !== "string" || message.length > 16 * 1024) {
+      try { ws.send(JSON.stringify({ type: "error", error: "invalid_frame", message: "Frame must be a small JSON object." })); } catch {}
+      return;
+    }
+    let frame: Record<string, unknown>;
+    try {
+      const value = JSON.parse(message);
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("bad frame");
+      frame = value as Record<string, unknown>;
+    } catch {
+      try { ws.send(JSON.stringify({ type: "error", error: "invalid_json", message: "Invalid JSON frame." })); } catch {}
+      return;
+    }
+    const attachment = ws.deserializeAttachment() as { memberId?: string } | null;
+    if (!attachment?.memberId) return;
+    const p = await this.load();
+    if (!p) { try { ws.send(JSON.stringify({ type: "bye", reason: "party_closed" })); } catch {} return; }
+    const member = p.members.find(m => m.memberId === attachment.memberId);
+    if (!member) { try { ws.send(JSON.stringify({ type: "bye", reason: "not_a_member" })); } catch {} ws.close(1008, "not a member"); return; }
+    member.lastSeenMs = Date.now();
+    const kind = typeof frame.type === "string" ? frame.type : "";
+    if (kind === "ping") {
+      ws.send(JSON.stringify({ type: "pong", clientMs: frame.clientMs ?? null, serverMs: Date.now() }));
+      await this.save(p);
+      return;
+    }
+    if (kind === "sync") { ws.send(JSON.stringify(this.stateFrame(p))); return; }
+    if (kind === "syncQueue") { ws.send(JSON.stringify(this.queueFrame(p))); return; }
+    if (kind === "report") { await this.save(p); return; }
+    if (kind === "chat") {
+      const textValue = typeof frame.text === "string" ? frame.text.trim().slice(0, 1000) : "";
+      if (textValue) {
+        p.messageCount++;
+        this.broadcast(p, { type: "chat", senderId: member.memberId, sender: member.displayName, text: textValue, timestamp: Date.now() });
+        await this.save(p);
+      }
+      return;
+    }
+    if (kind !== "control") return;
+    const action = typeof frame.action === "string" ? frame.action : "";
+    const hostRestricted = new Set(["play","pause","seek","setTrack","setQueue","queueAdd","queueRemove","queueClear","queueMove","next","previous","setAutoplay"]);
+    if (p.hostOnlyControl && !member.isHost && hostRestricted.has(action)) {
+      ws.send(JSON.stringify({ type: "error", error: "host_only", message: "Only the host can control the music in this party." }));
+      return;
+    }
+    const beforeQueueSeq = p.playback.queueSeq;
+    const now = Date.now();
+    const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : null;
+    const track = (v: unknown): Track | null => {
+      if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+      const t = v as Record<string, unknown>;
+      if (typeof t.videoId !== "string" || !t.videoId.trim()) return null;
+      const out: Track = { videoId: t.videoId.slice(0,128), title: typeof t.title === "string" ? t.title.slice(0,300) : "", artist: typeof t.artist === "string" ? t.artist.slice(0,300) : "", fromAutoplay: t.fromAutoplay === true };
+      if (typeof t.thumbnailUrl === "string" && /^https?:\/\//i.test(t.thumbnailUrl)) out.thumbnailUrl = t.thumbnailUrl.slice(0,1000);
+      const duration = num(t.durationMs); if (duration !== null && duration > 0) out.durationMs = duration;
+      return out;
+    };
+    const pos = num(frame.positionMs);
+    const touch = () => { p.playback.seq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
+    const touchQueue = () => { p.playback.queueSeq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
+    let failure: { error: string; message: string } | null = null;
+    switch (action) {
+      case "play": {
+        const at = pos ?? (p.playback.isPlaying ? p.playback.positionMs + Math.max(0, now-p.playback.anchorMs) : p.playback.positionMs);
+        p.playback.positionMs = Math.max(0, at); p.playback.isPlaying = true; p.playback.anchorMs = now + 350; touch(); break;
+      }
+      case "pause": {
+        const at = pos ?? (p.playback.isPlaying ? p.playback.positionMs + Math.max(0, now-p.playback.anchorMs) : p.playback.positionMs);
+        p.playback.positionMs = Math.max(0, at); p.playback.isPlaying = false; p.playback.anchorMs = now; touch(); break;
+      }
+      case "seek":
+        if (pos === null) failure = { error: "missing_position", message: "seek requires positionMs" };
+        else { p.playback.positionMs = Math.max(0,pos); p.playback.anchorMs = now + (p.playback.isPlaying ? 350 : 0); touch(); }
+        break;
+      case "setTrack": {
+        const t = track(frame.track);
+        if (!t) { failure = { error: "invalid_track", message: "Track must include videoId" }; break; }
+        p.playback.track = t; p.playback.positionMs = Math.max(0,pos ?? 0); p.playback.isPlaying = frame.isPlaying !== false;
+        p.playback.anchorMs = now + (p.playback.isPlaying ? 350 : 0); p.playback.startedBy = member.memberId; p.playback.startedByName = member.displayName;
+        const qi = num(frame.queueIndex);
+        p.playback.queueIndex = qi !== null && qi >= 0 && qi < p.playback.queue.length && p.playback.queue[qi].videoId === t.videoId ? qi : Math.max(-1,p.playback.queue.findIndex(x => x.videoId === t.videoId));
+        touch(); break;
+      }
+      case "setQueue": {
+        const raw = Array.isArray(frame.queue) ? frame.queue : [];
+        const tracks = raw.map(track).filter((x): x is Track => x !== null).slice(0,26);
+        let qi = num(frame.queueIndex) ?? -1;
+        if (p.playback.track && (qi < 0 || qi >= tracks.length || tracks[qi].videoId !== p.playback.track.videoId)) qi = tracks.findIndex(x => x.videoId === p.playback.track!.videoId);
+        p.playback.queue = tracks; p.playback.queueIndex = qi >= 0 && qi < tracks.length ? qi : -1; touchQueue(); break;
+      }
+      case "queueAdd": {
+        const candidates = frame.track ? [track(frame.track)] : (Array.isArray(frame.tracks) ? frame.tracks.map(track) : []);
+        const additions = candidates.filter((x): x is Track => x !== null);
+        const upcoming = p.playback.queueIndex >= 0 ? p.playback.queue.length-p.playback.queueIndex-1 : p.playback.queue.length;
+        if (!additions.length) failure = { error: "no_tracks", message: "No valid tracks supplied." };
+        else if (upcoming >= 25) failure = { error: "queue_full", message: "Queue is full (maximum 25 upcoming songs)." };
+        else {
+          const add = additions.slice(0,25-upcoming);
+          if (frame.playNext === true && p.playback.queueIndex >= 0) p.playback.queue.splice(p.playback.queueIndex+1,0,...add);
+          else p.playback.queue.push(...add);
+          touchQueue();
+        }
+        break;
+      }
+      case "queueRemove": {
+        const idx = typeof frame.videoId === "string" ? p.playback.queue.findIndex(x => x.videoId === frame.videoId) : num(frame.index);
+        if (idx === null || idx < 0 || idx >= p.playback.queue.length || idx === p.playback.queueIndex) failure = { error: "not_found", message: "Track is not in the upcoming queue." };
+        else { p.playback.queue.splice(idx,1); if (p.playback.queueIndex > idx) p.playback.queueIndex--; touchQueue(); }
+        break;
+      }
+      case "queueClear":
+        if (p.playback.queueIndex >= 0) p.playback.queue.splice(p.playback.queueIndex+1);
+        else p.playback.queue = [];
+        touchQueue(); break;
+      case "queueMove": {
+        const from = num(frame.fromIndex), to = num(frame.toIndex);
+        if (from === null || to === null || from <= p.playback.queueIndex || to <= p.playback.queueIndex || from < 0 || from >= p.playback.queue.length || to >= p.playback.queue.length) failure = { error: "invalid_move", message: "Invalid queue move indices." };
+        else { const [item] = p.playback.queue.splice(from,1); p.playback.queue.splice(to,0,item); touchQueue(); }
+        break;
+      }
+      case "next":
+      case "previous": {
+        const target = p.playback.queueIndex + (action === "next" ? 1 : -1);
+        if (target < 0 || target >= p.playback.queue.length) failure = { error: action === "next" ? "end_of_queue" : "start_of_queue", message: "No track at that queue position." };
+        else { p.playback.track = p.playback.queue[target]; p.playback.queueIndex = target; p.playback.positionMs = 0; p.playback.isPlaying = true; p.playback.anchorMs = now+350; p.playback.startedBy = member.memberId; p.playback.startedByName = member.displayName; touch(); }
+        break;
+      }
+      case "setAutoplay":
+        if (typeof frame.enabled !== "boolean") failure = { error: "invalid_autoplay", message: "AutoPlay must be enabled or disabled." };
+        else if (p.playback.autoplayEnabled !== frame.enabled) { p.playback.autoplayEnabled = frame.enabled; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = now; }
+        break;
+      case "setMaxMembers": {
+        const max = num(frame.maxMembers);
+        if (!member.isHost) failure = { error: "host_only", message: "Only the host can change the party size." };
+        else if (max === null || max < p.members.length || max < 2 || max > 10) failure = { error: "invalid_capacity", message: "Party size must be between 2 and 10 and not below the current member count." };
+        else p.maxMembers = max;
+        break;
+      }
+      case "setHostOnlyControl":
+        if (!member.isHost) failure = { error: "host_only", message: "Only the host can change who controls the music." };
+        else if (typeof frame.enabled !== "boolean") failure = { error: "invalid_control_policy", message: "Host-only control must be enabled or disabled." };
+        else p.hostOnlyControl = frame.enabled;
+        break;
+      case "kick": {
+        if (!member.isHost) failure = { error: "host_only", message: "Only the host can remove listeners." };
+        else if (typeof frame.memberId !== "string" || frame.memberId === member.memberId) failure = { error: "invalid_member", message: "Choose another listener to remove." };
+        else {
+          const index = p.members.findIndex(m => m.memberId === frame.memberId);
+          if (index < 0) failure = { error: "not_found", message: "That listener is no longer in this party." };
+          else {
+            p.members.splice(index,1);
+            for (const peer of this.ctx.getWebSockets()) {
+              const att = peer.deserializeAttachment() as { memberId?: string } | null;
+              if (att?.memberId === frame.memberId) { try { peer.send(JSON.stringify({ type: "bye", reason: "kicked", message: "The host removed you from this party." })); peer.close(1008,"kicked"); } catch {} }
+            }
+          }
+        }
+        break;
+      }
+      default: failure = { error: "unknown_action", message: "Unknown control action." };
+    }
+    if (failure) { ws.send(JSON.stringify({ type: "error", ...failure })); return; }
+    await this.save(p);
+    if (p.playback.queueSeq !== beforeQueueSeq) this.broadcast(p, this.queueFrame(p));
+    this.broadcast(p, this.stateFrame(p));
+    if (["kick","setMaxMembers","setHostOnlyControl"].includes(action)) this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+    this.broadcast(p, { type: "activity", actorId: member.memberId, actor: member.displayName, action });
+  }
+  async webSocketClose(ws: WebSocket) {
+    const attachment = ws.deserializeAttachment() as { memberId?: string } | null;
+    if (!attachment?.memberId) return;
+    const p = await this.load();
+    if (!p) return;
+    const member = p.members.find(m => m.memberId === attachment.memberId);
+    if (!member) return;
+    member.connected = false;
+    member.lastSeenMs = Date.now();
+    await this.save(p);
+    this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/list" && request.method === "GET") {
@@ -370,6 +585,27 @@ export class PartyRoom extends DurableObject<Env> {
         await updateDirectory(this.env, "remove", p.code);
       } else await this.save(p);
       return json({ ok: true });
+    }
+    if (url.pathname === "/websocket" && request.method === "GET") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return error(426, "upgrade_required", "WebSocket upgrade required.");
+      const offered = (request.headers.get("Sec-WebSocket-Protocol") || "").split(",").map(v => v.trim());
+      const token = bearer(request) || offered.find(v => v.startsWith("bitchord.token."))?.slice("bitchord.token.".length) || "";
+      const p = await this.load();
+      if (!p) return error(404, "no_such_party", "No party with that code.");
+      const member = p.members.find(m => m.token === token);
+      if (!token || !member) return error(401, "bad_token", "This device is not a member of that party.");
+      const pair = new WebSocketPair();
+      const client = pair[0], server = pair[1];
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ memberId: member.memberId });
+      member.connected = true;
+      member.lastSeenMs = Date.now();
+      await this.save(p);
+      server.send(JSON.stringify({ type: "welcome", you: this.memberWire(member), party: partyWire(p), serverMs: Date.now() }));
+      this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+      const headers = new Headers();
+      if (offered.includes("bitchord.v1")) headers.set("Sec-WebSocket-Protocol", "bitchord.v1");
+      return new Response(null, { status: 101, webSocket: client, headers } as ResponseInit);
     }
     return error(404, "not_found", "Not found.");
   }
