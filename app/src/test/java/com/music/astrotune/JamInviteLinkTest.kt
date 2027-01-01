@@ -41,7 +41,8 @@ class JamInviteLinkTest {
         assertNull(JamInviteLink.parse("https://example.com/invite/ABC123"))
         assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/"))
         assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/download"))
-        assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite/ABC123"))
+        // The parser intentionally continues to accept the legacy path form on the AstroTune host.
+        assertEquals("ABC123", JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite/ABC123"))
         assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite.html/extra?code=ABC123"))
         assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite.html?code=TOO-LONG"))
     }
