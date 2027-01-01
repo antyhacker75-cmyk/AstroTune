@@ -255,6 +255,7 @@ object ListenTogether {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
+    private val seenActivityIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val _activity = MutableStateFlow<List<PartyActivity>>(emptyList())
     /** Last 100 actions for this app session only. */
     val activity: StateFlow<List<PartyActivity>> = _activity.asStateFlow()
@@ -914,7 +915,8 @@ object ListenTogether {
         if (cleaned.length != CODE_LENGTH) {
             throw PartyException("bad_code", "A party code is six letters or digits.")
         }
-        refuseIfRecentlyKicked(cleaned)
+        // Always let the server receive the join attempt so the active party can
+        // announce a kicked member's rejoin attempt to everyone still connected.
         val membership = post(
             "$serverBase/api/parties/$cleaned/join",
             JoinRequest(who.userId, who.deviceId, who.name, who.avatar),
@@ -1005,14 +1007,8 @@ object ListenTogether {
                 }
             }
 
-            if (recentKicks().containsKey(cleanedTargetCode)) {
-                val refusal = "Couldn’t let you in — you’ve recently been kicked out of this party."
-                return@withContext if (_state.value.inParty) {
-                    SwitchPartyResult.TargetFailedRecovered(_state.value.code.orEmpty(), refusal)
-                } else {
-                    SwitchPartyResult.TargetFailedNoParty(refusal)
-                }
-            }
+            // Do not short-circuit locally: the server must receive this attempt
+            // and broadcast the rejection into the active party chat.
 
             val oldServerBase = activePartyServerBase ?: resolveHttpBase(_customServer.value)
             val oldCode = _state.value.code
@@ -1458,6 +1454,8 @@ object ListenTogether {
             }
 
             "activity" -> {
+                val eventId = frame["id"]?.jsonPrimitive?.content
+                if (!eventId.isNullOrBlank() && !seenActivityIds.add(eventId)) return
                 val action = frame["action"]?.jsonPrimitive?.content ?: return
                 val by = frame["by"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return
                 val atMs = frame["atMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: received
@@ -1689,7 +1687,9 @@ object ListenTogether {
             return Result.failure(PartyException("bad_code", "A party code is six letters or digits."))
         }
         return runCatching {
-            refuseIfRecentlyKicked(cleaned)
+            // Do not reject a kicked device locally during preview. The join
+            // request must reach the party server so the members still inside
+            // can receive the join_rejected activity in their party chat.
             val base = resolveHttpBase(server ?: effectiveIdleServerBase())
             if (base.isBlank()) throw PartyException("no_server", "Set the party server address first.")
             val response = http.get("$base/api/parties/$cleaned/preview")

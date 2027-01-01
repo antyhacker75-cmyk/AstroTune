@@ -1462,13 +1462,13 @@ class PlaybackService : MediaLibraryService() {
             // keeping the timeline clean and ensuring REPEAT_MODE_ALL loops only CONTEXT items.
             if (!isQueueUndoRestoring(exoPlayer)) QueueCoordinator.consumePlayedUserQueue(exoPlayer)
 
-            // The queue moving on by itself. Nobody pressed anything, but it
-            // is still this device deciding what the party plays next, and no
-            // other path reports it: an automatic advance never passes through
-            // the session wrapper. A skip does pass through it, and is reported
-            // there; publishing is debounced, so being told twice costs nothing.
+            // An automatic advance is published only by the party host.
+            // Listener devices also reach this callback as their local queues
+            // advance, but those transitions are consequences of party sync,
+            // not new song selections. Manual skips still pass through the
+            // session wrapper and retain the identity of the person who tapped.
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
-                partySync?.onLocalIntent()
+                partySync?.onAutomaticTrackAdvance()
             }
             autoplayLoadJob?.cancel()
             autoplayLoadJob = null

@@ -34,12 +34,12 @@ import kotlin.math.abs
  * echoing its own corrections around the party forever. This one never has to
  * guess, because the two directions arrive through physically different doors:
  *
- *  - **Outbound** is [onLocalIntent], called only from [PlaybackService]'s
- *    `SessionPlayer` — the [androidx.media3.common.ForwardingPlayer] every
- *    *user* action passes through, wherever it came from: the app, the
- *    notification, a headset button, Android Auto. Plus the one thing that is
- *    the user's intent without being their action, the queue moving on by
- *    itself at the end of a track.
+ *  - **Outbound** user actions are [onLocalIntent], called from
+ *    [PlaybackService]'s `SessionPlayer` — the
+ *    [androidx.media3.common.ForwardingPlayer] every *user* action passes
+ *    through, wherever it came from: the app, notification, headset or Android
+ *    Auto. Automatic queue advances use [onAutomaticTrackAdvance] and are
+ *    published only by the party host, never by listener devices.
  *  - **Inbound** is [reconcile], which writes straight to the ExoPlayer,
  *    underneath that wrapper. So nothing this class does to the player can ever
  *    come back to it as an intent.
@@ -286,6 +286,22 @@ class PartySync(
             delay(PUBLISH_DEBOUNCE_MS)
             publish()
         }
+    }
+
+    /**
+     * An automatic queue advance is authoritative only on the party host.
+     *
+     * Every listener's local player can reach the end of the same track, but
+     * those transitions are consequences of following the party, not new
+     * selections. Letting every device publish here makes each member appear
+     * to have changed the song. The host is the single publisher for automatic
+     * advances; manual user actions still use [onLocalIntent] on any member
+     * when party controls allow them.
+     */
+    fun onAutomaticTrackAdvance() {
+        val party = ListenTogether.state.value
+        if (!party.inParty || party.you?.isHost != true) return
+        onLocalIntent()
     }
 
     /** A queue row started dragging in the UI. See [onLocalIntent]. */

@@ -1015,6 +1015,7 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 		}
 
 		queueBefore := p.Playback.QueueSeq
+		playbackSeqBefore := p.Playback.Seq
 		action, _ := frame["action"].(string)
 		success, errCode, errMsg := applyControl(p, member, action, frame)
 		if success {
@@ -1023,13 +1024,18 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 			if p.Playback.QueueSeq != queueBefore {
 				hubInst.Broadcast(p.Code, queueFrame(p), "")
 			}
-			hubInst.Broadcast(p.Code, stateFrame(p), "")
+			if action != protocol.ActionSetTrack || p.Playback.Seq != playbackSeqBefore || p.Playback.QueueSeq != queueBefore {
+				hubInst.Broadcast(p.Code, stateFrame(p), "")
+			}
 			if action == protocol.ActionKick ||
 				action == protocol.ActionSetMaxMembers ||
 				action == protocol.ActionSetHostOnlyControl {
 				hubInst.Broadcast(p.Code, membersFrame(p), "")
 			}
-			hubInst.Broadcast(p.Code, activityFrame(member, action, frame), "")
+			if (action != protocol.ActionSetTrack || p.Playback.Seq != playbackSeqBefore || p.Playback.QueueSeq != queueBefore) &&
+				frame["_automaticAdvance"] != true {
+				hubInst.Broadcast(p.Code, activityFrame(member, action, frame), "")
+			}
 		} else if errCode != "" {
 			_ = sc.WriteJSON(map[string]interface{}{
 				"type":    protocol.FrameError,
@@ -1090,7 +1096,53 @@ func applyControl(p *party.Party, member *party.Member, action string, frame map
 			qi := int(qIndex)
 			qIndexPtr = &qi
 		}
-		p.Playback.SetTrack(&member.MemberId, t, pos, isPlaying, qIndexPtr, &member.DisplayName)
+
+		// A connected listener can echo the party's already-current track back
+		// to the server while applying a remote sync update. Treat an identical
+		// track/play-state/position as an echo, not as a new user song change.
+		if current := p.Playback.Track; current != nil && current.VideoId == t.VideoId &&
+			p.Playback.IsPlaying == isPlaying {
+			currentPosition := p.Playback.PositionAt(clock.NowMs())
+			delta := currentPosition - pos
+			if delta < 0 {
+				delta = -delta
+			}
+			queueMatches := qIndexPtr == nil || *qIndexPtr == p.Playback.QueueIndex
+			if delta <= 3000 && queueMatches {
+				return true, "", ""
+			}
+		}
+
+		// A listener can reach the end of its locally-synchronised copy a little
+		// before the host's setTrack reaches this socket. The old echo test above
+		// cannot recognise that request: the server is still on the previous
+		// track, whose position is clamped at its duration, while the listener is
+		// already reporting position zero on the next queue item. Recognise this
+		// narrow end-of-track transition as automatic so it updates playback
+		// without assigning the song change to whichever listener reported first.
+		automaticAdvance := false
+		if current := p.Playback.Track; current != nil && p.Playback.IsPlaying && isPlaying &&
+			current.DurationMs != nil && *current.DurationMs > 0 {
+			nextIndex := p.Playback.QueueIndex + 1
+			if nextIndex >= 0 && nextIndex < len(p.Playback.Queue) &&
+				p.Playback.Queue[nextIndex] != nil &&
+				p.Playback.Queue[nextIndex].VideoId == t.VideoId {
+					remaining := *current.DurationMs - p.Playback.PositionAt(clock.NowMs())
+					if remaining >= -1000 && remaining <= 6000 {
+						automaticAdvance = true
+						qIndexPtr = &nextIndex
+					}
+			}
+		}
+
+		if automaticAdvance {
+			// This is playback following the queue, not a member choosing a song.
+			// Keep the state transition but leave StartedBy/UpdatedBy unattributed.
+			p.Playback.SetTrack(nil, t, pos, isPlaying, qIndexPtr, nil)
+			frame["_automaticAdvance"] = true
+		} else {
+			p.Playback.SetTrack(&member.MemberId, t, pos, isPlaying, qIndexPtr, &member.DisplayName)
+		}
 		return true, "", ""
 
 	case protocol.ActionSetQueue:
