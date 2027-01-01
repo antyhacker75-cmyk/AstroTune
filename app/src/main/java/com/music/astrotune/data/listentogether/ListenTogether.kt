@@ -914,7 +914,8 @@ object ListenTogether {
         if (cleaned.length != CODE_LENGTH) {
             throw PartyException("bad_code", "A party code is six letters or digits.")
         }
-        refuseIfRecentlyKicked(cleaned)
+        // Always let the server receive the join attempt so the active party can
+        // announce a kicked member's rejoin attempt to everyone still connected.
         val membership = post(
             "$serverBase/api/parties/$cleaned/join",
             JoinRequest(who.userId, who.deviceId, who.name, who.avatar),
@@ -1005,14 +1006,8 @@ object ListenTogether {
                 }
             }
 
-            if (recentKicks().containsKey(cleanedTargetCode)) {
-                val refusal = "Couldn’t let you in — you’ve recently been kicked out of this party."
-                return@withContext if (_state.value.inParty) {
-                    SwitchPartyResult.TargetFailedRecovered(_state.value.code.orEmpty(), refusal)
-                } else {
-                    SwitchPartyResult.TargetFailedNoParty(refusal)
-                }
-            }
+            // Do not short-circuit locally: the server must receive this attempt
+            // and broadcast the rejection into the active party chat.
 
             val oldServerBase = activePartyServerBase ?: resolveHttpBase(_customServer.value)
             val oldCode = _state.value.code
