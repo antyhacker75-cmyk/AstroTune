@@ -1684,7 +1684,9 @@ object ListenTogether {
             return Result.failure(PartyException("bad_code", "A party code is six letters or digits."))
         }
         return runCatching {
-            refuseIfRecentlyKicked(cleaned)
+            // Do not reject a kicked device locally during preview. The join
+            // request must reach the party server so the members still inside
+            // can receive the join_rejected activity in their party chat.
             val base = resolveHttpBase(server ?: effectiveIdleServerBase())
             if (base.isBlank()) throw PartyException("no_server", "Set the party server address first.")
             val response = http.get("$base/api/parties/$cleaned/preview")
