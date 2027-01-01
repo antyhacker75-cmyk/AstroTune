@@ -255,6 +255,7 @@ object ListenTogether {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
+    private val seenActivityIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val _activity = MutableStateFlow<List<PartyActivity>>(emptyList())
     /** Last 100 actions for this app session only. */
     val activity: StateFlow<List<PartyActivity>> = _activity.asStateFlow()
@@ -1453,6 +1454,8 @@ object ListenTogether {
             }
 
             "activity" -> {
+                val eventId = frame["id"]?.jsonPrimitive?.content
+                if (!eventId.isNullOrBlank() && !seenActivityIds.add(eventId)) return
                 val action = frame["action"]?.jsonPrimitive?.content ?: return
                 val by = frame["by"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return
                 val atMs = frame["atMs"]?.jsonPrimitive?.content?.toLongOrNull() ?: received
