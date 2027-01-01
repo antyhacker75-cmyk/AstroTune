@@ -34,12 +34,12 @@ import kotlin.math.abs
  * echoing its own corrections around the party forever. This one never has to
  * guess, because the two directions arrive through physically different doors:
  *
- *  - **Outbound** is [onLocalIntent], called only from [PlaybackService]'s
- *    `SessionPlayer` — the [androidx.media3.common.ForwardingPlayer] every
- *    *user* action passes through, wherever it came from: the app, the
- *    notification, a headset button, Android Auto. Plus the one thing that is
- *    the user's intent without being their action, the queue moving on by
- *    itself at the end of a track.
+ *  - **Outbound** user actions are [onLocalIntent], called from
+ *    [PlaybackService]'s `SessionPlayer` — the
+ *    [androidx.media3.common.ForwardingPlayer] every *user* action passes
+ *    through, wherever it came from: the app, notification, headset or Android
+ *    Auto. Automatic queue advances use [onAutomaticTrackAdvance] and are
+ *    published only by the party host, never by listener devices.
  *  - **Inbound** is [reconcile], which writes straight to the ExoPlayer,
  *    underneath that wrapper. So nothing this class does to the player can ever
  *    come back to it as an intent.
