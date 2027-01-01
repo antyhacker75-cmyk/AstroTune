@@ -481,6 +481,7 @@ export class PartyRoom extends DurableObject<Env> {
     const touch = () => { p.playback.seq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
     const touchQueue = () => { p.playback.queueSeq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
     let failure: { error: string; message: string } | null = null;
+    let removedMemberName = "";
     switch (action) {
       case "play": {
         const at = pos ?? (p.playback.isPlaying ? p.playback.positionMs + Math.max(0, now-p.playback.anchorMs) : p.playback.positionMs);
@@ -570,6 +571,7 @@ export class PartyRoom extends DurableObject<Env> {
           const index = p.members.findIndex(m => m.memberId === frame.memberId);
           if (index < 0) failure = { error: "not_found", message: "That listener is no longer in this party." };
           else {
+            removedMemberName = p.members[index].displayName;
             p.members.splice(index,1);
             for (const peer of this.ctx.getWebSockets()) {
               const att = peer.deserializeAttachment() as { memberId?: string } | null;
@@ -588,7 +590,8 @@ export class PartyRoom extends DurableObject<Env> {
     if (["kick","setMaxMembers","setHostOnlyControl"].includes(action)) this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
     let detail = "";
     const song = p.playback.track?.title?.trim() || "the song";
-    if (action === "setTrack") detail = "changed the song to " + song + ".";
+    if (action === "kick") detail = "removed " + removedMemberName + " from the party.";
+    else if (action === "setTrack") detail = "changed the song to " + song + ".";
     else if (action === "play") detail = "played " + song + ".";
     else if (action === "pause") detail = "paused " + song + ".";
     else if (action === "queueAdd") {
