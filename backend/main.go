@@ -1024,7 +1024,7 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 			if p.Playback.QueueSeq != queueBefore {
 				hubInst.Broadcast(p.Code, queueFrame(p), "")
 			}
-			if p.Playback.Seq != playbackSeqBefore || p.Playback.QueueSeq != queueBefore {
+			if action != protocol.ActionSetTrack || p.Playback.Seq != playbackSeqBefore || p.Playback.QueueSeq != queueBefore {
 				hubInst.Broadcast(p.Code, stateFrame(p), "")
 			}
 			if action == protocol.ActionKick ||
@@ -1032,9 +1032,7 @@ func handleSocketFrame(p *party.Party, member *party.Member, sc *hub.SafeConn, f
 				action == protocol.ActionSetHostOnlyControl {
 				hubInst.Broadcast(p.Code, membersFrame(p), "")
 			}
-			if p.Playback.Seq != playbackSeqBefore || p.Playback.QueueSeq != queueBefore ||
-				action == protocol.ActionKick || action == protocol.ActionSetMaxMembers ||
-				action == protocol.ActionSetHostOnlyControl {
+			if action != protocol.ActionSetTrack || p.Playback.Seq != playbackSeqBefore || p.Playback.QueueSeq != queueBefore {
 				hubInst.Broadcast(p.Code, activityFrame(member, action, frame), "")
 			}
 		} else if errCode != "" {
