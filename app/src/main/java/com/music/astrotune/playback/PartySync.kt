@@ -288,6 +288,22 @@ class PartySync(
         }
     }
 
+    /**
+     * An automatic queue advance is authoritative only on the party host.
+     *
+     * Every listener's local player can reach the end of the same track, but
+     * those transitions are consequences of following the party, not new
+     * selections. Letting every device publish here makes each member appear
+     * to have changed the song. The host is the single publisher for automatic
+     * advances; manual user actions still use [onLocalIntent] on any member
+     * when party controls allow them.
+     */
+    fun onAutomaticTrackAdvance() {
+        val party = ListenTogether.state.value
+        if (!party.inParty || party.you?.isHost != true) return
+        onLocalIntent()
+    }
+
     /** A queue row started dragging in the UI. See [onLocalIntent]. */
     private var queueDragActive = false
 
