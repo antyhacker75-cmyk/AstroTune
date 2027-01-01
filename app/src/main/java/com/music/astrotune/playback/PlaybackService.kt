@@ -1468,7 +1468,7 @@ class PlaybackService : MediaLibraryService() {
             // the session wrapper. A skip does pass through it, and is reported
             // there; publishing is debounced, so being told twice costs nothing.
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
-                partySync?.onLocalIntent()
+                partySync?.onAutomaticTrackAdvance()
             }
             autoplayLoadJob?.cancel()
             autoplayLoadJob = null
