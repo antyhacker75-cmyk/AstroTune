@@ -287,10 +287,23 @@ export default {
         } else if (match[2] === "join" && request.method === "POST") {
           const body = await readJson(request);
           const invalid = body ? validateJoin(body) : "A valid JSON object is required.";
-          response = invalid ? error(body ? 422 : 400, body ? "validation_error" : "invalid_json", invalid) :
-            await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/join", {
-              method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-            });
+          if (invalid) {
+            response = error(body ? 422 : 400, body ? "validation_error" : "invalid_json", invalid);
+          } else {
+            const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+            const limiterId = env.DIRECTORY.idFromName("active-parties");
+            const limitResponse = await env.DIRECTORY.get(limiterId).fetch(
+              "https://directory.internal/allow-join?ip=" + encodeURIComponent(ip)
+            );
+            const limit = await limitResponse.json<{ allowed: boolean; retryAfterMs?: number }>();
+            if (!limit.allowed) {
+              response = error(429, "join_rate_limited", "Too many join attempts. Please wait a minute before trying again.");
+            } else {
+              response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/join", {
+                method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+              });
+            }
+          }
         } else if (!match[2] && request.method === "GET") {
           response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/snapshot", {
             headers: { authorization: "Bearer " + bearer(request) },
@@ -329,6 +342,21 @@ export class PartyDirectory extends DurableObject<Env> {
         return json({ allowed: true });
       }
       if (previous.count >= 2) return json({ allowed: false });
+      await this.ctx.storage.put(key, { startedAt: previous.startedAt, count: previous.count + 1 });
+      return json({ allowed: true });
+    }
+    if (url.pathname === "/allow-join" && request.method === "GET") {
+      const ip = url.searchParams.get("ip") || "unknown";
+      const key = "join-rate:" + ip;
+      const now = Date.now();
+      const previous = await this.ctx.storage.get<{ startedAt: number; count: number }>(key);
+      if (!previous || now - previous.startedAt >= 60_000) {
+        await this.ctx.storage.put(key, { startedAt: now, count: 1 });
+        return json({ allowed: true });
+      }
+      if (previous.count >= 12) {
+        return json({ allowed: false, retryAfterMs: Math.max(0, 60_000 - (now - previous.startedAt)) });
+      }
       await this.ctx.storage.put(key, { startedAt: previous.startedAt, count: previous.count + 1 });
       return json({ allowed: true });
     }
