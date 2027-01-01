@@ -410,6 +410,9 @@ export class PartyRoom extends DurableObject<Env> {
       }
     }
   }
+  private activity(p: PartyState, actor: string, action: string, detail: string) {
+    this.broadcast(p, { type: "activity", action, by: actor, detail, atMs: Date.now() });
+  }
   private stateFrame(p: PartyState) {
     return { type: "state", playback: playbackWire(p.playback, Date.now()), serverMs: Date.now() };
   }
@@ -583,7 +586,19 @@ export class PartyRoom extends DurableObject<Env> {
     if (p.playback.queueSeq !== beforeQueueSeq) this.broadcast(p, this.queueFrame(p));
     this.broadcast(p, this.stateFrame(p));
     if (["kick","setMaxMembers","setHostOnlyControl"].includes(action)) this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
-    this.broadcast(p, { type: "activity", actorId: member.memberId, actor: member.displayName, action });
+    let detail = "";
+    const song = p.playback.track?.title?.trim() || "the song";
+    if (action === "setTrack") detail = "changed the song to " + song + ".";
+    else if (action === "play") detail = "played " + song + ".";
+    else if (action === "pause") detail = "paused " + song + ".";
+    else if (action === "queueAdd") {
+      const names = (Array.isArray(frame.tracks) ? frame.tracks : frame.track ? [frame.track] : [])
+        .map((item) => item && typeof item === "object" && typeof (item as Record<string, unknown>).title === "string" ? String((item as Record<string, unknown>).title).trim() : "")
+        .filter(Boolean);
+      detail = "added " + (names.length ? names.join(", ") : "a song") + " to the queue.";
+    } else if (action === "setQueue") detail = "updated the playlist.";
+    else if (action === "setHostOnlyControl") detail = (p.hostOnlyControl ? "turned on" : "turned off") + " host-only control.";
+    if (detail) this.activity(p, member.displayName, action, detail);
   }
   async webSocketClose(ws: WebSocket) {
     const attachment = ws.deserializeAttachment() as { memberId?: string } | null;
@@ -642,6 +657,10 @@ export class PartyRoom extends DurableObject<Env> {
       if (!existing && p.members.length >= p.maxMembers) return error(409, "party_full", "This party is full (" + p.maxMembers + " devices).");
       const joined = await this.join(p, body);
       await this.save(p);
+      if (!existing) {
+        this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+        this.activity(p, joined.member.displayName, "join", "joined the party.");
+      }
       return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) });
     }
     if (url.pathname === "/snapshot" && request.method === "GET") {
@@ -672,11 +691,16 @@ export class PartyRoom extends DurableObject<Env> {
       if (!token || index < 0) return error(401, "bad_token", "This device is not a member of that party.");
       const [removed] = p.members.splice(index, 1);
       if (removed.isHost && p.members.length) p.members[0].isHost = true;
+      if (p.members.length) {
+        await this.save(p);
+        this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+        this.activity(p, removed.displayName, "leave", "left the party.");
+      }
       if (!p.members.length) {
         await this.ctx.storage.delete(this.key);
         await firebaseDeleteParty(this.env, p.code);
         await updateDirectory(this.env, "remove", p.code);
-      } else await this.save(p);
+      }
       return json({ ok: true });
     }
     if (url.pathname === "/websocket" && request.method === "GET") {
