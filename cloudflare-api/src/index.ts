@@ -12,6 +12,7 @@ type Track = {
 type PartyState = {
   code: string; createdAtMs: number; touchedAtMs: number; maxMembers: number;
   hostOnlyControl: boolean; messageCount: number; members: Member[];
+  kickedMembers?: { deviceId: string; displayName: string; kickedAtMs: number }[];
   playback: {
     seq: number; track: Track | null; queue: Track[]; queueIndex: number;
     queueSeq: number; isPlaying: boolean; positionMs: number; anchorMs: number;
@@ -642,7 +643,11 @@ export class PartyRoom extends DurableObject<Env> {
           const index = p.members.findIndex(m => m.memberId === frame.memberId);
           if (index < 0) failure = { error: "not_found", message: "That listener is no longer in this party." };
           else {
-            removedMemberName = p.members[index].displayName;
+            const removed = p.members[index];
+            removedMemberName = removed.displayName;
+            p.kickedMembers = [...(p.kickedMembers || []).filter(x => x.deviceId !== removed.deviceId), {
+              deviceId: removed.deviceId, displayName: removed.displayName, kickedAtMs: now,
+            }].slice(-50);
             p.members.splice(index,1);
             for (const peer of this.ctx.getWebSockets()) {
               const att = peer.deserializeAttachment() as { memberId?: string } | null;
@@ -709,7 +714,7 @@ export class PartyRoom extends DurableObject<Env> {
       const p: PartyState = {
         code: String(body.code || ""), createdAtMs: now, touchedAtMs: now,
         maxMembers: Number.isInteger(body.maxMembers) ? Number(body.maxMembers) : 5,
-        hostOnlyControl: false, messageCount: 0, members: [],
+        hostOnlyControl: false, messageCount: 0, members: [], kickedMembers: [],
         playback: {
           seq: 0, track: null, queue: [], queueIndex: -1, queueSeq: 0,
           isPlaying: false, positionMs: 0, anchorMs: now, updatedBy: null,
@@ -727,7 +732,14 @@ export class PartyRoom extends DurableObject<Env> {
       if (!p) return error(404, "no_such_party", "No party with that code.");
       const body = await readJson(request);
       if (!body) return error(400, "invalid_json", "Invalid JSON.");
-      const existing = p.members.find((m) => m.deviceId === String(body.deviceId));
+      const attemptedDeviceId = String(body.deviceId);
+      const existing = p.members.find((m) => m.deviceId === attemptedDeviceId);
+      const kicked = (p.kickedMembers || []).find((m) => m.deviceId === attemptedDeviceId);
+      if (kicked) {
+        const attemptedName = String(body.displayName || kicked.displayName).trim().slice(0, 80) || kicked.displayName;
+        this.activity(p, attemptedName, "join_rejected", "tried to rejoin after being removed from the party.");
+        return error(403, "kicked_from_party", "The host removed this device from the party. You cannot rejoin this party.");
+      }
       if (!existing && p.members.length >= p.maxMembers) {
         const attemptedName = String(body.displayName || "").trim().slice(0, 80);
         if (attemptedName) this.activity(p, attemptedName, "join_rejected", "tried to join, but the party is full.");
