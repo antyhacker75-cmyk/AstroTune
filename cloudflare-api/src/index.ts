@@ -506,10 +506,12 @@ export class PartyRoom extends DurableObject<Env> {
       return out;
     };
     const pos = num(frame.positionMs);
-    const touch = () => { p.playback.seq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
+    const touch = (by: string | null = member.memberId) => { p.playback.seq++; p.playback.updatedBy = by; p.playback.updatedAtMs = Date.now(); };
     const touchQueue = () => { p.playback.queueSeq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
     let failure: { error: string; message: string } | null = null;
     let removedMemberName = "";
+    let automaticAdvance = false;
+    let duplicateTrackEcho = false;
     switch (action) {
       case "play": {
         const at = pos ?? (p.playback.isPlaying ? p.playback.positionMs + Math.max(0, now-p.playback.anchorMs) : p.playback.positionMs);
@@ -526,11 +528,52 @@ export class PartyRoom extends DurableObject<Env> {
       case "setTrack": {
         const t = track(frame.track);
         if (!t) { failure = { error: "invalid_track", message: "Track must include videoId" }; break; }
-        p.playback.track = t; p.playback.positionMs = Math.max(0,pos ?? 0); p.playback.isPlaying = frame.isPlaying !== false;
-        p.playback.anchorMs = now + (p.playback.isPlaying ? 350 : 0); p.playback.startedBy = member.memberId; p.playback.startedByName = member.displayName;
         const qi = num(frame.queueIndex);
-        p.playback.queueIndex = qi !== null && qi >= 0 && qi < p.playback.queue.length && p.playback.queue[qi].videoId === t.videoId ? qi : Math.max(-1,p.playback.queue.findIndex(x => x.videoId === t.videoId));
-        touch(); break;
+        const isPlaying = frame.isPlaying !== false;
+        const current = p.playback.track;
+        const currentPosition = p.playback.isPlaying
+          ? p.playback.positionMs + Math.max(0, now - p.playback.anchorMs)
+          : p.playback.positionMs;
+        const boundedCurrentPosition = current?.durationMs
+          ? Math.min(currentPosition, current.durationMs)
+          : currentPosition;
+        const queueMatches = qi === null || qi === p.playback.queueIndex;
+
+        // Applying the current party track can echo back through a listener's
+        // local player. It is not a new selection and must not create activity.
+        if (current?.videoId === t.videoId && p.playback.isPlaying === isPlaying &&
+          queueMatches && Math.abs(boundedCurrentPosition - Math.max(0, pos ?? 0)) <= 3000) {
+          duplicateTrackEcho = true;
+          break;
+        }
+
+        // A listener can finish its local copy just before the host's state
+        // reaches it. The server is then still on the previous track at its
+        // duration, while the listener reports position zero on the next queue
+        // item. Treat only this near-end, exact-next-item transition as
+        // automatic playback rather than attributing it to that listener.
+        const nextIndex = p.playback.queueIndex + 1;
+        if (current && p.playback.isPlaying && isPlaying &&
+          typeof current.durationMs === "number" && current.durationMs > 0 &&
+          nextIndex >= 0 && nextIndex < p.playback.queue.length &&
+          p.playback.queue[nextIndex]?.videoId === t.videoId) {
+          const remaining = current.durationMs - boundedCurrentPosition;
+          if (remaining >= -1000 && remaining <= 6000) {
+            automaticAdvance = true;
+          }
+        }
+
+        p.playback.track = t;
+        p.playback.positionMs = Math.max(0,pos ?? 0);
+        p.playback.isPlaying = isPlaying;
+        p.playback.anchorMs = now + (p.playback.isPlaying ? 350 : 0);
+        p.playback.startedBy = automaticAdvance ? null : member.memberId;
+        p.playback.startedByName = automaticAdvance ? null : member.displayName;
+        p.playback.queueIndex = qi !== null && qi >= 0 && qi < p.playback.queue.length && p.playback.queue[qi].videoId === t.videoId
+          ? qi
+          : Math.max(-1,p.playback.queue.findIndex(x => x.videoId === t.videoId));
+        touch(automaticAdvance ? null : member.memberId);
+        break;
       }
       case "setQueue": {
         const raw = Array.isArray(frame.queue) ? frame.queue : [];
@@ -629,7 +672,7 @@ export class PartyRoom extends DurableObject<Env> {
       detail = "added " + (names.length ? names.join(", ") : "a song") + " to the queue.";
     } else if (action === "setQueue") detail = "updated the playlist.";
     else if (action === "setHostOnlyControl") detail = (p.hostOnlyControl ? "turned on" : "turned off") + " host-only control.";
-    if (detail) this.activity(p, member.displayName, action, detail);
+    if (detail && !automaticAdvance && !duplicateTrackEcho) this.activity(p, member.displayName, action, detail);
   }
   async webSocketClose(ws: WebSocket) {
     const attachment = ws.deserializeAttachment() as { memberId?: string } | null;
