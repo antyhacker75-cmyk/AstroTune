@@ -41,15 +41,15 @@ class JamInviteLinkTest {
         assertNull(JamInviteLink.parse("https://example.com/invite/ABC123"))
         assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/"))
         assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/download"))
-        assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite/ABC123/"))
-        assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite/ABC123/extra"))
-        assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite/TOO-LONG"))
+        assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite/ABC123"))
+        assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite.html/extra?code=ABC123"))
+        assertNull(JamInviteLink.parse("https://astrotune-web.mlbbat.workers.dev/invite.html?code=TOO-LONG"))
     }
 
     @Test
     fun `builds the canonical share URL`() {
         assertEquals(
-            "https://astrotune-web.mlbbat.workers.dev/invite/ABC123",
+            "https://astrotune-web.mlbbat.workers.dev/invite.html?code=ABC123",
             JamInviteLink.url("abc123"),
         )
     }
@@ -65,11 +65,11 @@ class JamInviteLinkTest {
             JamInviteLink.url("abc123", "https://my-party.onrender.com/"),
         )
         assertEquals(
-            "https://astrotune-web.mlbbat.workers.dev/invite/ABC123",
+            "https://astrotune-web.mlbbat.workers.dev/invite.html?code=ABC123",
             JamInviteLink.url("abc123", ""),
         )
         assertEquals(
-            "https://astrotune-web.mlbbat.workers.dev/invite/ABC123",
+            "https://astrotune-web.mlbbat.workers.dev/invite.html?code=ABC123",
             JamInviteLink.url("abc123", null),
         )
     }
@@ -102,7 +102,7 @@ class JamInviteLinkTest {
 
     @Test
     fun `parses web invite with server parameter`() {
-        val invite = JamInviteLink.parseInvite("https://astrotune-web.mlbbat.workers.dev/invite/ABC123?server=https%3A%2F%2Fcustom.example.com")
+        val invite = JamInviteLink.parseInvite("https://astrotune-web.mlbbat.workers.dev/invite.html?code=ABC123&server=https%3A%2F%2Fcustom.example.com")
         assertEquals("ABC123", invite?.code)
         assertEquals("https://custom.example.com", invite?.serverUrl)
     }
@@ -135,7 +135,7 @@ class JamInviteLinkTest {
         } else {
             JamInviteLink.url(code, activePartyHost)
         }
-        assertEquals("https://astrotune-web.mlbbat.workers.dev/invite/JAM001", link)
+        assertEquals("https://astrotune-web.mlbbat.workers.dev/invite.html?code=JAM001", link)
     }
 
     @Test
@@ -148,7 +148,7 @@ class JamInviteLinkTest {
             JamInviteLink.url(code, customHost)
         }
         assertEquals("https://astrotune-web.mlbbat.workers.dev/invite.html?code=JAM002&server=https%3A%2F%2Fcustom.jam.example.com", link)
-        assertNotEquals("https://astrotune-web.mlbbat.workers.dev/invite/JAM002", link)
+        assertNotEquals("https://astrotune-web.mlbbat.workers.dev/invite.html?code=JAM002", link)
     }
 
     @Test
@@ -165,7 +165,7 @@ class JamInviteLinkTest {
 
     @Test
     fun `invariant 4 explicit invite target ignores idle fallback`() {
-        val explicitInvite = "https://astrotune-web.mlbbat.workers.dev/invite/JAM004?server=https%3A%2F%2Ftarget.party.com"
+        val explicitInvite = "https://astrotune-web.mlbbat.workers.dev/invite.html?code=JAM004&server=https%3A%2F%2Ftarget.party.com"
         val parsed = JamInviteLink.parseInvite(explicitInvite)
         assertEquals("JAM004", parsed?.code)
         assertEquals("https://target.party.com", parsed?.serverUrl)
