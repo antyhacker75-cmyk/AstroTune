@@ -657,7 +657,11 @@ export class PartyRoom extends DurableObject<Env> {
       const body = await readJson(request);
       if (!body) return error(400, "invalid_json", "Invalid JSON.");
       const existing = p.members.find((m) => m.deviceId === String(body.deviceId));
-      if (!existing && p.members.length >= p.maxMembers) return error(409, "party_full", "This party is full (" + p.maxMembers + " devices).");
+      if (!existing && p.members.length >= p.maxMembers) {
+        const attemptedName = String(body.displayName || "").trim().slice(0, 80);
+        if (attemptedName) this.activity(p, attemptedName, "join_rejected", "tried to join, but the party is full.");
+        return error(409, "party_full", "This party is full (" + p.maxMembers + " devices).");
+      }
       const joined = await this.join(p, body);
       await this.save(p);
       if (!existing) {
