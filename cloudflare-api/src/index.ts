@@ -13,6 +13,7 @@ type PartyState = {
   code: string; createdAtMs: number; touchedAtMs: number; maxMembers: number;
   hostOnlyControl: boolean; messageCount: number; members: Member[];
   kickedMembers?: { deviceId: string; displayName: string; kickedAtMs: number }[];
+  recentActivities?: { id: string; action: string; by: string; detail: string; atMs: number }[];
   playback: {
     seq: number; track: Track | null; queue: Track[]; queueIndex: number;
     queueSeq: number; isPlaying: boolean; positionMs: number; anchorMs: number;
@@ -440,7 +441,9 @@ export class PartyRoom extends DurableObject<Env> {
     }
   }
   private activity(p: PartyState, actor: string, action: string, detail: string) {
-    this.broadcast(p, { type: "activity", action, by: actor, detail, atMs: Date.now() });
+    const event = { id: randomHex(12), action, by: actor, detail, atMs: Date.now() };
+    p.recentActivities = [...(p.recentActivities || []), event].slice(-100);
+    this.broadcast(p, { type: "activity", ...event });
   }
   private stateFrame(p: PartyState) {
     return { type: "state", playback: playbackWire(p.playback, Date.now()), serverMs: Date.now() };
@@ -677,7 +680,10 @@ export class PartyRoom extends DurableObject<Env> {
       detail = "added " + (names.length ? names.join(", ") : "a song") + " to the queue.";
     } else if (action === "setQueue") detail = "updated the playlist.";
     else if (action === "setHostOnlyControl") detail = (p.hostOnlyControl ? "turned on" : "turned off") + " host-only control.";
-    if (detail && !automaticAdvance && !duplicateTrackEcho) this.activity(p, member.displayName, action, detail);
+    if (detail && !automaticAdvance && !duplicateTrackEcho) {
+      this.activity(p, member.displayName, action, detail);
+      await this.save(p);
+    }
   }
   async webSocketClose(ws: WebSocket) {
     const attachment = ws.deserializeAttachment() as { memberId?: string } | null;
@@ -738,11 +744,15 @@ export class PartyRoom extends DurableObject<Env> {
       if (kicked) {
         const attemptedName = String(body.displayName || kicked.displayName).trim().slice(0, 80) || kicked.displayName;
         this.activity(p, attemptedName, "join_rejected", "tried to rejoin after being removed from the party.");
+        await this.save(p);
         return error(403, "kicked_from_party", "The host removed this device from the party. You cannot rejoin this party.");
       }
       if (!existing && p.members.length >= p.maxMembers) {
         const attemptedName = String(body.displayName || "").trim().slice(0, 80);
-        if (attemptedName) this.activity(p, attemptedName, "join_rejected", "tried to join, but the party is full.");
+        if (attemptedName) {
+          this.activity(p, attemptedName, "join_rejected", "tried to join, but the party is full.");
+          await this.save(p);
+        }
         return error(409, "party_full", "This party is full (" + p.maxMembers + " devices).");
       }
       const joined = await this.join(p, body);
@@ -785,6 +795,7 @@ export class PartyRoom extends DurableObject<Env> {
         await this.save(p);
         this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
         this.activity(p, removed.displayName, "leave", "left the party.");
+        await this.save(p);
       }
       if (!p.members.length) {
         await this.ctx.storage.delete(this.key);
@@ -810,6 +821,9 @@ export class PartyRoom extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(Date.now() + 5000);
       await this.save(p);
       server.send(JSON.stringify({ type: "welcome", you: this.memberWire(member), party: partyWire(p), serverMs: Date.now() }));
+      for (const event of (p.recentActivities || []).slice(-100)) {
+        server.send(JSON.stringify({ type: "activity", ...event, replay: true }));
+      }
       this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
       const headers = new Headers();
       if (offered.includes("bitchord.v1")) headers.set("Sec-WebSocket-Protocol", "bitchord.v1");
