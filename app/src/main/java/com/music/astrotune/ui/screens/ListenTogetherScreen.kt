@@ -505,6 +505,8 @@ fun ListenTogetherScreen(
                 onSetCapacity = ListenTogether::setMaxMembers,
                 onSetHostOnlyControl = ListenTogether::setHostOnlyControl,
                 onKick = ListenTogether::kick,
+                onTransferHost = ListenTogether::transferHost,
+                onSetMusicAccess = ListenTogether::setMusicControllerAccess,
             )
             // Inside the party branch on purpose. A log of who skipped what is
             // a thing to look back over while a party is running; on the page
@@ -832,7 +834,10 @@ private fun InAParty(
     onSetCapacity: (Int) -> Unit,
     onSetHostOnlyControl: (Boolean) -> Unit,
     onKick: (String) -> Unit,
+    onTransferHost: (String) -> Unit,
+    onSetMusicAccess: (String, Boolean) -> Unit,
 ) {
+    var pendingMemberAction by remember { mutableStateOf<Pair<PartyMember, String>?>(null) }
     SettingsGroup(
         header = stringResource(R.string.listen_together_code),
         footer = stringResource(R.string.listen_together_code_footer),
@@ -907,7 +912,14 @@ private fun InAParty(
         }
         state.members.forEachIndexed { index, member ->
             if (index > 0) RowDivider()
-            MemberRow(member = member, isYou = member.memberId == state.you?.memberId, canKick = state.you?.isHost == true && !member.isHost, onKick = { onKick(member.memberId) })
+            MemberRow(
+                member = member,
+                isYou = member.memberId == state.you?.memberId,
+                canManage = state.you?.isHost == true && !member.isHost,
+                onKick = { pendingMemberAction = member to "remove" },
+                onTransferHost = { pendingMemberAction = member to "host" },
+                onSetMusicAccess = { enabled -> pendingMemberAction = member to if (enabled) "grant" else "revoke" },
+            )
         }
     }
 
@@ -924,6 +936,37 @@ private fun InAParty(
             title = stringResource(R.string.listen_together_leave),
             subtitle = stringResource(R.string.listen_together_leave_subtitle),
             onClick = onLeave,
+        )
+    }
+    pendingMemberAction?.let { (target, action) ->
+        val actionTitle = when (action) {
+            "remove" -> "Remove ${target.displayName}?"
+            "host" -> "Transfer host to ${target.displayName}?"
+            "grant" -> "Allow ${target.displayName} to control music?"
+            else -> "Revoke ${target.displayName}\u2019s music access?"
+        }
+        val actionBody = when (action) {
+            "remove" -> "They will be removed from this party and cannot rejoin with this device."
+            "host" -> "They will become the host. You will be demoted to a regular member."
+            "grant" -> "They will be able to control shared playback while host-only control is enabled."
+            else -> "They will remain in the party but will no longer be able to control shared playback while host-only control is enabled."
+        }
+        AlertDialog(
+            onDismissRequest = { pendingMemberAction = null },
+            title = { Text(actionTitle) },
+            text = { Text(actionBody) },
+            confirmButton = {
+                TextButton(onClick = {
+                    when (action) {
+                        "remove" -> onKick(target.memberId)
+                        "host" -> onTransferHost(target.memberId)
+                        "grant" -> onSetMusicAccess(target.memberId, true)
+                        "revoke" -> onSetMusicAccess(target.memberId, false)
+                    }
+                    pendingMemberAction = null
+                }) { Text("Confirm") }
+            },
+            dismissButton = { TextButton(onClick = { pendingMemberAction = null }) { Text("Cancel") } },
         )
     }
 }
@@ -1017,7 +1060,14 @@ private fun PartyAvatar(url: String?, size: Dp = ICON_SIZE) {
 }
 
 @Composable
-private fun MemberRow(member: PartyMember, isYou: Boolean, canKick: Boolean = false, onKick: () -> Unit = {}) {
+private fun MemberRow(
+    member: PartyMember,
+    isYou: Boolean,
+    canManage: Boolean = false,
+    onKick: () -> Unit = {},
+    onTransferHost: () -> Unit = {},
+    onSetMusicAccess: (Boolean) -> Unit = {},
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1075,8 +1125,15 @@ private fun MemberRow(member: PartyMember, isYou: Boolean, canKick: Boolean = fa
         if (member.isHost) {
             Spacer(Modifier.width(8.dp))
             Badge(stringResource(R.string.listen_together_host))
-        } else if (canKick) {
-            TextButton(onClick = onKick) { Text(stringResource(R.string.listen_together_remove)) }
+        }
+        if (canManage) {
+            Column(horizontalAlignment = Alignment.End) {
+                TextButton(onClick = onTransferHost) { Text("Make host") }
+                TextButton(onClick = { onSetMusicAccess(!member.canControlMusic) }) {
+                    Text(if (member.canControlMusic) "Revoke music" else "Allow music")
+                }
+                TextButton(onClick = onKick) { Text(stringResource(R.string.listen_together_remove)) }
+            }
         }
     }
 }
