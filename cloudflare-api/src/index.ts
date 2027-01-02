@@ -808,7 +808,7 @@ export class PartyRoom extends DurableObject<Env> {
     member.connected = false;
     member.lastSeenMs = Date.now();
     await this.save(p);
-    this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+    this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m, p)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
     if (this.ctx.getWebSockets().length === 0) await this.ctx.storage.deleteAlarm();
   }
   async webSocketError(ws: WebSocket) {
@@ -844,7 +844,7 @@ export class PartyRoom extends DurableObject<Env> {
       };
       const joined = await this.join(p, body);
       await this.save(p);
-      return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) }, 201);
+      return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member, p), party: partyWire(p) }, 201);
     }
     if (url.pathname === "/join" && request.method === "POST") {
       const p = await this.load();
@@ -871,10 +871,10 @@ export class PartyRoom extends DurableObject<Env> {
       const joined = await this.join(p, body);
       await this.save(p);
       if (!existing) {
-        this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+        this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m, p)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
         await this.activity(p, joined.member.displayName, "join", "joined the party.");
       }
-      return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) });
+      return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member, p), party: partyWire(p) });
     }
     if (url.pathname === "/chat/reply" && request.method === "POST") {
       const p = await this.load();
@@ -966,7 +966,7 @@ export class PartyRoom extends DurableObject<Env> {
       p.musicControllerIds = (p.musicControllerIds || []).filter((id) => p.members.some((m) => m.memberId === id));
       if (p.members.length) {
         await this.save(p);
-        this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+        this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m, p)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
         await this.activity(p, removed.displayName, "leave", "left the party.");
         await this.save(p);
       }
@@ -993,11 +993,11 @@ export class PartyRoom extends DurableObject<Env> {
       member.lastSeenMs = Date.now();
       await this.ctx.storage.setAlarm(Date.now() + 5000);
       await this.save(p);
-      server.send(JSON.stringify({ type: "welcome", you: this.memberWire(member), party: partyWire(p), serverMs: Date.now() }));
+      server.send(JSON.stringify({ type: "welcome", you: this.memberWire(member, p), party: partyWire(p), serverMs: Date.now() }));
       for (const event of (p.recentActivities || []).slice(-100)) {
         server.send(JSON.stringify({ type: "activity", ...event, replay: true }));
       }
-      this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+      this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m, p)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
       const headers = new Headers();
       if (offered.includes("bitchord.v1")) headers.set("Sec-WebSocket-Protocol", "bitchord.v1");
       return new Response(null, { status: 101, webSocket: client, headers } as ResponseInit);
