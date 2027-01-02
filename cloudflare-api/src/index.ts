@@ -106,7 +106,7 @@ async function sendFcm(env: Env, registrationToken: string, data: Record<string,
     headers: { authorization: "Bearer " + accessToken, "content-type": "application/json" },
     body: JSON.stringify({ message: {
       token: registrationToken,
-      notification: { title: data.title || "AstroTune · Party Chat", body: data.body || "New party message" },
+      // Data-only: Android builds the notification locally with an inline Reply action.
       data: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, String(value)])),
       android: { priority: "HIGH", notification: { channel_id: "party_chat", sound: "default" } },
     } }),
