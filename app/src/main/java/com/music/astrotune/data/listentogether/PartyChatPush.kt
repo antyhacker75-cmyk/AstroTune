@@ -165,7 +165,7 @@ object PartyChatPush {
                             .data(lineAvatarUrl)
                             .size(96)
                             .build()
-                        (ImageLoader(context).execute(request) as? SuccessResult)?.drawable?.toBitmap()
+                        (ImageLoader(context).execute(request) as? SuccessResult)?.image?.toBitmap()
                     }.getOrNull()
                     if (bitmap != null) personBuilder.setIcon(IconCompat.createWithBitmap(bitmap))
                 }
