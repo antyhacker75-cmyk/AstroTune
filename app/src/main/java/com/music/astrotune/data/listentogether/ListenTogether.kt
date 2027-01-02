@@ -203,7 +203,7 @@ object ListenTogether {
          * listener mid-party. Everything reading it has to follow.
          */
         val controlsLocked: Boolean
-            get() = inParty && hostOnlyControl && you?.isHost != true
+            get() = inParty && you?.canControlMusic == false
     }
 
     /** A refusal from the server, carrying the machine-readable half. */
@@ -1166,6 +1166,12 @@ object ListenTogether {
     fun setMaxMembers(value: Int) = control("setMaxMembers") { put("maxMembers", value) }
 
     fun kick(memberId: String) = control("kick") { put("memberId", memberId) }
+
+    fun setMusicControllerAccess(memberId: String, enabled: Boolean) = control("setMusicControllerAccess") {
+        put("memberId", memberId); put("enabled", enabled)
+    }
+
+    fun transferHost(memberId: String) = control("transferHost") { put("memberId", memberId) }
 
     fun setAutoplay(enabled: Boolean) = control("setAutoplay") { put("enabled", enabled) }
 
