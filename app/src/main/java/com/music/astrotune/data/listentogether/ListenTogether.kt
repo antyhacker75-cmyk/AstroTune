@@ -695,6 +695,19 @@ object ListenTogether {
         }
     }
 
+    private fun storeNotificationReplySession(code: String, server: String, heldToken: String) {
+        EncryptedPrefs.openSecure(appContext, SECRET_PREFS)?.edit()
+            ?.putString(KEY_REPLY_CODE, code)
+            ?.putString(KEY_REPLY_SERVER, server)
+            ?.putString(KEY_REPLY_TOKEN, heldToken)
+            ?.apply()
+    }
+
+    private fun clearNotificationReplySession() {
+        EncryptedPrefs.openSecure(appContext, SECRET_PREFS)?.edit()
+            ?.remove(KEY_REPLY_CODE)?.remove(KEY_REPLY_SERVER)?.remove(KEY_REPLY_TOKEN)?.apply()
+    }
+
     @Volatile
     private var session: DefaultClientWebSocketSession? = null
     private var socketJob: Job? = null
@@ -871,6 +884,7 @@ object ListenTogether {
             token = membership.token
             prefs.edit().putString(KEY_CODE, membership.code).apply()
             writeStoredToken(membership.token)
+            storeNotificationReplySession(membership.code, serverBase, membership.token)
             clock.reset()
             _state.value = State(
                 code = membership.code,
@@ -1059,6 +1073,7 @@ object ListenTogether {
                 token = membership.token
                 prefs.edit().putString(KEY_CODE, membership.code).apply()
                 writeStoredToken(membership.token)
+                storeNotificationReplySession(membership.code, targetBase, membership.token)
                 clock.reset()
                 _state.value = State(
                     code = membership.code,
@@ -1093,6 +1108,7 @@ object ListenTogether {
             activePartyServerBase = null
             prefs.edit().remove(KEY_CODE).apply()
             writeStoredToken(null)
+            clearNotificationReplySession()
             _state.value = State()
             if (code != null && held != null) {
                 releaseStaleSlotOnServer(currentServer, code, held)
@@ -1196,16 +1212,23 @@ object ListenTogether {
 
     /** Sends a notification's inline reply through the same party chat stream. */
     suspend fun sendNotificationReply(code: String, text: String) {
-        val state = _state.value
-        if (state.code != code) throw PartyException("party_not_active", "Open AstroTune and rejoin this party before replying.")
-        val held = token ?: throw PartyException("party_not_active", "Your party session has expired.")
-        val base = activePartyServerBase ?: throw PartyException("no_server", "Party server unavailable.")
+        val secure = EncryptedPrefs.openSecure(appContext, SECRET_PREFS)
+            ?: throw PartyException("reply_unavailable", "Secure party credentials are unavailable.")
+        val savedCode = secure.getString(KEY_REPLY_CODE, null)
+        val held = secure.getString(KEY_REPLY_TOKEN, null)
+        val base = secure.getString(KEY_REPLY_SERVER, null)
+        if (savedCode != code || held.isNullOrBlank() || base.isNullOrBlank()) {
+            throw PartyException("party_not_active", "Your party session has expired.")
+        }
         val response = http.post("$base/api/parties/$code/chat/reply") {
             header("Authorization", "Bearer $held")
             contentType(ContentType.Application.Json)
             setBody(mapOf("text" to text))
         }
-        if (!response.status.isSuccess()) throw response.toPartyException()
+        if (!response.status.isSuccess()) {
+            if (response.status.value == 401 || response.status.value == 403 || response.status.value == 404) clearNotificationReplySession()
+            throw response.toPartyException()
+        }
     }
 
     /**
@@ -1853,6 +1876,9 @@ object ListenTogether {
     private val ABSOLUTE_URL = Regex("""(?:https?|wss?)://[^\s,;)\]}'\"]+""", RegexOption.IGNORE_CASE)
     private const val KEY_CODE = "party_code"
     private const val KEY_TOKEN = "party_token"
+    private const val KEY_REPLY_CODE = "party_reply_code"
+    private const val KEY_REPLY_SERVER = "party_reply_server"
+    private const val KEY_REPLY_TOKEN = "party_reply_token"
     private const val KEY_DEVICE = "device_id"
     private const val KEY_PSEUDONYM_SECRET = "pseudonym_secret"
     private const val SECRET_PREFS = "bitchord_party_secret"
