@@ -1253,9 +1253,25 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun publishPartyNotificationArtwork(activePlayer: Player) {
         val metadata = activePlayer.mediaMetadata
+        // Media3 sources can provide artwork as either a remote URI or embedded
+        // bytes. FCM notifications need a durable app-local reference when the
+        // player only exposes the embedded image.
+        val artworkReference = metadata.artworkUri?.toString()
+            ?.takeIf { it.isNotBlank() }
+            ?: metadata.artworkData
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { bytes ->
+                    runCatching {
+                        val artworkFile = java.io.File(cacheDir, "party-chat-now-playing-artwork")
+                        artworkFile.writeBytes(bytes)
+                        artworkFile.toURI().toString()
+                    }.getOrDefault("")
+                }
+                .orEmpty()
+
         getSharedPreferences("party_chat_notifications", Context.MODE_PRIVATE)
             .edit()
-            .putString("now_playing_artwork", metadata.artworkUri?.toString().orEmpty())
+            .putString("now_playing_artwork", artworkReference)
             .putString("now_playing_title", metadata.title?.toString().orEmpty())
             .putString("now_playing_artist", metadata.artist?.toString().orEmpty())
             .apply()
@@ -2386,6 +2402,7 @@ class PlaybackService : MediaLibraryService() {
         // playback starts and when the queue moves on while already playing.
         lastRepeatMode = exoPlayer.repeatMode
         exoPlayer.addListener(playbackListener)
+        publishPartyNotificationArtwork(exoPlayer)
         // After the player exists and before the session is built: the
         // session's wrapper reports the user's actions to it.
         partySync = PartySync(scope) { player }.also { it.start() }
@@ -3422,6 +3439,7 @@ class PlaybackService : MediaLibraryService() {
         spareFilter = heldFilter
 
         incoming.addListener(playbackListener)
+        publishPartyNotificationArtwork(incoming)
         incoming.addAnalyticsListener(formatListener)
         adoptFormatOf(incoming)
 
@@ -4792,6 +4810,7 @@ class PlaybackService : MediaLibraryService() {
         activeFilter = spareFilter
         spareFilter = heldFilter
         incoming.addListener(playbackListener)
+        publishPartyNotificationArtwork(incoming)
         incoming.addAnalyticsListener(formatListener)
         adoptFormatOf(incoming)
 
@@ -8893,6 +8912,7 @@ class PlaybackService : MediaLibraryService() {
             setupLoudness(items.getOrNull(index.coerceIn(items.indices))?.mediaId)
         }
         newActive.addListener(playbackListener)
+        publishPartyNotificationArtwork(newActive)
         newActive.addAnalyticsListener(formatListener)
 
         val newCrossfade = createCrossfadeController()
