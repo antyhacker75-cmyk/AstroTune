@@ -1,7 +1,6 @@
 package com.music.astrotune
 
 import android.Manifest
-import android.content.Context
 import android.content.Intent
 import android.media.MediaRecorder
 import android.net.Uri
@@ -25,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,7 +37,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
-import androidx.compose.ui.graphics.Color
 import coil3.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +74,16 @@ fun RecognizeMusicScreen(contentPadding: PaddingValues) {
     var state by remember { mutableStateOf<RecognitionUiState>(RecognitionUiState.Ready) }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var captureFile by remember { mutableStateOf<File?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            recorder?.let { active ->
+                runCatching { active.stop() }
+                active.release()
+            }
+            captureFile?.delete()
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -135,7 +144,7 @@ fun RecognizeMusicScreen(contentPadding: PaddingValues) {
             state = RecognitionUiState.Processing
             try {
                 val track = withContext(Dispatchers.IO) {
-                    uploadRecognitionClip(context, currentFile)
+                    uploadRecognitionClip(currentFile)
                 }
                 state = if (track == null) RecognitionUiState.NotFound else RecognitionUiState.Found(track)
             } catch (error: Exception) {
@@ -227,7 +236,7 @@ fun RecognizeMusicScreen(contentPadding: PaddingValues) {
     }
 }
 
-private fun uploadRecognitionClip(context: Context, file: File): RecognizedTrack? {
+private fun uploadRecognitionClip(file: File): RecognizedTrack? {
     val base = BuildConfig.LISTEN_TOGETHER_SERVER.trimEnd('/')
     require(base.startsWith("https://") || base.startsWith("http://")) {
         "The AstroTune recognition server is not configured."
