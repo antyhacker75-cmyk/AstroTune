@@ -13,6 +13,8 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.music.astrotune.MainActivity
 import com.music.astrotune.R
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -118,11 +120,32 @@ object PartyChatPush {
         val replyAction = NotificationCompat.Action.Builder(
             android.R.drawable.ic_menu_send, "Reply", replyPending
         ).addRemoteInput(remoteInput).setAllowGeneratedReplies(true).build()
+        // Keep the latest five messages for this party so updating the same
+        // notification does not erase the earlier chat lines.
+        val historyKey = "history_$code"
+        val history = synchronized(this) {
+            val prefs = context.getSharedPreferences("party_chat_notifications", Context.MODE_PRIVATE)
+            val stored = runCatching { JSONArray(prefs.getString(historyKey, "[]")) }.getOrDefault(JSONArray())
+            stored.put(JSONObject().put("sender", sender).put("text", text))
+            while (stored.length() > 5) stored.remove(0)
+            prefs.edit().putString(historyKey, stored.toString()).apply()
+            stored
+        }
+        val inboxStyle = NotificationCompat.InboxStyle()
+            .setBigContentTitle("Party chat · $code")
+            .setSummaryText("Recent messages")
+        for (index in 0 until history.length()) {
+            val item = history.optJSONObject(index) ?: continue
+            val lineSender = item.optString("sender", "Party member")
+            val lineText = item.optString("text", "")
+            inboxStyle.addLine("$lineSender: $lineText")
+        }
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_logo)
-            .setContentTitle("$sender · $code")
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentTitle("Party chat · $code")
+            .setContentText("$sender: $text")
+            .setStyle(inboxStyle)
+            .setNumber(history.length())
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
