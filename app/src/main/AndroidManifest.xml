@@ -110,6 +110,18 @@
             android:value="true" />
 
         <service
+            android:name=".data.listentogether.PartyChatMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".data.listentogether.PartyChatReplyReceiver"
+            android:exported="false" />
+
+        <service
             android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
             android:enabled="false"
             android:exported="false">
