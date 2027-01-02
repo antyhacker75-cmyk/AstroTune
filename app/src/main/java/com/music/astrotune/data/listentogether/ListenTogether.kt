@@ -883,6 +883,7 @@ object ListenTogether {
             )
         }
         connect()
+        PartyChatPush.refreshRegistration(appContext)
         return membership.code
     }
 
@@ -940,6 +941,7 @@ object ListenTogether {
             )
         }
         connect()
+        PartyChatPush.refreshRegistration(appContext)
         return membership.code
     }
 
@@ -1071,6 +1073,7 @@ object ListenTogether {
 
             // Outside NonCancellable: establish socket connection
             connect()
+            PartyChatPush.refreshRegistration(appContext)
 
             SwitchPartyResult.Success(membership.code)
         }
