@@ -178,10 +178,33 @@ object PartyChatPush {
                 )
             }
 
+            // Add the current song sleeve to the chat notification while
+            // MessagingStyle keeps each message paired with its own sender avatar.
+            val nowPlaying = context.getSharedPreferences(
+                "party_chat_notifications", Context.MODE_PRIVATE
+            )
+            val artworkUrl = nowPlaying.getString("now_playing_artwork", null)
+            val artworkBitmap = artworkUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                runCatching {
+                    val request = ImageRequest.Builder(context)
+                        .data(url)
+                        .size(256)
+                        .build()
+                    (ImageLoader(context).execute(request) as? SuccessResult)?.image?.toBitmap()
+                }.getOrNull()
+            }
+            val trackTitle = nowPlaying.getString("now_playing_title", "").orEmpty()
+            val trackArtist = nowPlaying.getString("now_playing_artist", "").orEmpty()
+            val nowPlayingLine = listOf(trackTitle, trackArtist)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification_logo)
                 .setContentTitle("Party chat · $code")
                 .setContentText("$sender: $text")
+                .setSubText(nowPlayingLine.takeIf { it.isNotBlank() }?.let { "Now playing · $it" })
+                .setLargeIcon(artworkBitmap)
                 .setStyle(style)
                 .setNumber(history.length())
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)

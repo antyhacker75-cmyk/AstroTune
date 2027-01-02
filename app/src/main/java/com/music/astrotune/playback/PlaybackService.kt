@@ -1246,6 +1246,21 @@ class PlaybackService : MediaLibraryService() {
      * — and this has to move with it. It is attached to exactly one player at a
      * time: the one [player] names.
      */
+    /**
+     * Shares the current track sleeve with party-chat notifications. Kept in
+     * app-private preferences so an FCM callback can decorate its notification
+     * without needing notification-listener access to the media session.
+     */
+    private fun publishPartyNotificationArtwork(activePlayer: Player) {
+        val metadata = activePlayer.mediaMetadata
+        getSharedPreferences("party_chat_notifications", Context.MODE_PRIVATE)
+            .edit()
+            .putString("now_playing_artwork", metadata.artworkUri?.toString().orEmpty())
+            .putString("now_playing_title", metadata.title?.toString().orEmpty())
+            .putString("now_playing_artist", metadata.artist?.toString().orEmpty())
+            .apply()
+    }
+
     private val playbackListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
             val activePlayer = this@PlaybackService.player ?: return
@@ -1396,7 +1411,12 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
+        override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+            player?.let(::publishPartyNotificationArtwork)
+        }
+
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            player?.let(::publishPartyNotificationArtwork)
             invalidateQueueUndo()
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
