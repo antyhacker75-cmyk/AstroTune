@@ -534,7 +534,8 @@ export class PartyRoom extends DurableObject<Env> {
           title: "AstroTune · " + p.code,
           body: member.displayName + ": " + textValue,
           type: "party_chat", partyCode: p.code, senderId: member.memberId,
-          sender: member.displayName, text: textValue, timestamp: String(timestamp),
+          sender: member.displayName, avatarUrl: member.avatarUrl || "",
+          text: textValue, timestamp: String(timestamp),
         };
         const pushTargets = p.members.filter((recipient) => recipient.memberId !== member.memberId)
           .flatMap((recipient) => (recipient.fcmTokens || []).map(async (registrationToken) => {
@@ -892,7 +893,8 @@ export class PartyRoom extends DurableObject<Env> {
       const payload = {
         title: "AstroTune · " + p.code, body: member.displayName + ": " + textValue,
         type: "party_chat", partyCode: p.code, senderId: member.memberId,
-        sender: member.displayName, text: textValue, timestamp: String(timestamp),
+        sender: member.displayName, avatarUrl: member.avatarUrl || "",
+        text: textValue, timestamp: String(timestamp),
       };
       const pushTargets = p.members.filter((recipient) => recipient.memberId !== member.memberId)
         .flatMap((recipient) => (recipient.fcmTokens || []).map(async (registrationToken) => {
