@@ -45,11 +45,19 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import com.music.astrotune.ui.components.IosSwitch
+import com.music.astrotune.ui.components.LocalLiquidGlassEnabled
+import com.music.astrotune.ui.components.isGlassSupported
+import com.music.astrotune.ui.components.liquidGlass
+import com.music.astrotune.ui.components.lightweightLiquidGlass
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -952,6 +960,14 @@ private fun InAParty(
             else -> "They will remain in the party but will no longer be able to control shared playback while host-only control is enabled."
         }
         AlertDialog(
+            modifier = if (LocalLiquidGlassEnabled.current && isGlassSupported()) {
+                Modifier.liquidGlass(shape = RoundedCornerShape(28.dp))
+            } else {
+                Modifier.lightweightLiquidGlass(
+                    shape = RoundedCornerShape(28.dp),
+                    fallbackColor = MaterialTheme.colorScheme.surface,
+                )
+            },
             onDismissRequest = { pendingMemberAction = null },
             title = { Text(actionTitle) },
             text = { Text(actionBody) },
@@ -967,6 +983,9 @@ private fun InAParty(
                 }) { Text("Confirm") }
             },
             dismissButton = { TextButton(onClick = { pendingMemberAction = null }) { Text("Cancel") } },
+            shape = RoundedCornerShape(28.dp),
+            containerColor = Color.Transparent,
+            tonalElevation = 0.dp,
         )
     }
 }
@@ -1127,12 +1146,55 @@ private fun MemberRow(
             Badge(stringResource(R.string.listen_together_host))
         }
         if (canManage) {
-            Column(horizontalAlignment = Alignment.End) {
-                TextButton(onClick = onTransferHost) { Text("Make host") }
-                TextButton(onClick = { onSetMusicAccess(!member.hasMusicControlAccess) }) {
-                    Text(if (member.hasMusicControlAccess) "Revoke music" else "Allow music")
+            var actionsExpanded by remember(member.memberId) { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { actionsExpanded = true }) {
+                    Icon(
+                        imageVector = SfIcons.Miscellaneous,
+                        contentDescription = "Manage ${member.displayName}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                TextButton(onClick = onKick) { Text(stringResource(R.string.listen_together_remove)) }
+                DropdownMenu(
+                    expanded = actionsExpanded,
+                    onDismissRequest = { actionsExpanded = false },
+                    modifier = if (LocalLiquidGlassEnabled.current && isGlassSupported()) {
+                        Modifier.liquidGlass(shape = RoundedCornerShape(18.dp))
+                    } else {
+                        Modifier.lightweightLiquidGlass(
+                            shape = RoundedCornerShape(18.dp),
+                            fallbackColor = MaterialTheme.colorScheme.surface,
+                        )
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    containerColor = Color.Transparent,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Make host") },
+                        leadingIcon = { Icon(SfIcons.Person, contentDescription = null) },
+                        onClick = { actionsExpanded = false; onTransferHost() },
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (member.hasMusicControlAccess) "Revoke music" else "Allow music") },
+                        leadingIcon = { Icon(SfIcons.MusicNote, contentDescription = null) },
+                        onClick = { actionsExpanded = false; onSetMusicAccess(!member.hasMusicControlAccess) },
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.listen_together_remove), color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(SfIcons.DeleteSweep, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = { actionsExpanded = false; onKick() },
+                    )
+                }
             }
         }
     }
