@@ -1167,6 +1167,12 @@ object ListenTogether {
 
     fun kick(memberId: String) = control("kick") { put("memberId", memberId) }
 
+    fun setMusicControllerAccess(memberId: String, enabled: Boolean) = control("setMusicControllerAccess") {
+        put("memberId", memberId); put("enabled", enabled)
+    }
+
+    fun transferHost(memberId: String) = control("transferHost") { put("memberId", memberId) }
+
     fun setAutoplay(enabled: Boolean) = control("setAutoplay") { put("enabled", enabled) }
 
     /** Host only, and refused by the server from anybody else. @see State.controlsLocked */
