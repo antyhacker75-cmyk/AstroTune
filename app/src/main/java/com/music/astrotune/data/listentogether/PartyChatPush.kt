@@ -1,0 +1,116 @@
+package com.music.astrotune.data.listentogether
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
+import com.google.firebase.messaging.FirebaseMessagingService
+import com.google.firebase.messaging.RemoteMessage
+import com.music.astrotune.MainActivity
+import com.music.astrotune.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+private const val CHANNEL_ID = "party_chat"
+private const val KEY_REPLY = "party_chat_reply"
+private const val ACTION_REPLY = "com.music.astrotune.action.PARTY_CHAT_REPLY"
+
+class PartyChatMessagingService : FirebaseMessagingService() {
+    override fun onNewToken(token: String) {
+        getSharedPreferences("party_chat_push", Context.MODE_PRIVATE)
+            .edit().putString("fcm_token", token).apply()
+        PartyChatPush.registerIfInParty(token)
+    }
+
+    override fun onMessageReceived(message: RemoteMessage) {
+        val data = message.data
+        if (data["type"] != "party_chat") return
+        val code = data["partyCode"].orEmpty()
+        val sender = data["sender"].orEmpty().ifBlank { "Party member" }
+        val text = data["text"].orEmpty().ifBlank { "Sent a message" }
+        if (code.isBlank()) return
+        PartyChatPush.show(this, code, sender, text)
+    }
+}
+
+object PartyChatPush {
+    fun refreshRegistration(context: Context) {
+        com.google.firebase.messaging.FirebaseMessaging.getInstance().token
+            .addOnSuccessListener { token ->
+                context.applicationContext.getSharedPreferences("party_chat_push", Context.MODE_PRIVATE)
+                    .edit().putString("fcm_token", token).apply()
+                registerIfInParty(token)
+            }
+    }
+
+    fun registerIfInParty(token: String) {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { ListenTogether.registerPushToken(token) }
+        }
+    }
+
+    internal fun show(context: Context, code: String, sender: String, text: String) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Party chat", NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("party_code", code)
+        }
+        val openPending = PendingIntent.getActivity(
+            context, code.hashCode(), openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val replyIntent = Intent(context, PartyChatReplyReceiver::class.java).apply {
+            action = ACTION_REPLY
+            putExtra("party_code", code)
+        }
+        val replyPending = PendingIntent.getBroadcast(
+            context, code.hashCode(), replyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+        val remoteInput = RemoteInput.Builder(KEY_REPLY).setLabel("Reply to party…").build()
+        val replyAction = NotificationCompat.Action.Builder(
+            android.R.drawable.ic_menu_send, "Reply", replyPending
+        ).addRemoteInput(remoteInput).setAllowGeneratedReplies(true).build()
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_logo)
+            .setContentTitle("$sender · $code")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .addAction(replyAction)
+            .build()
+        manager.notify(code.hashCode(), notification)
+    }
+}
+
+class PartyChatReplyReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val reply = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_REPLY)
+            ?.toString()?.trim().orEmpty()
+        val code = intent.getStringExtra("party_code").orEmpty()
+        if (reply.isBlank() || code.isBlank()) return
+        val pending = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                ListenTogether.sendNotificationReply(code, reply)
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+}
