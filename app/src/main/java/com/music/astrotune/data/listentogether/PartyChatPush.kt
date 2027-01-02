@@ -31,8 +31,15 @@ class PartyChatMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
-        if (data["type"] != "party_chat") return
+        val type = data["type"]
         val code = data["partyCode"].orEmpty()
+        if (type == "party_activity") {
+            val title = data["title"].orEmpty().ifBlank { "AstroTune · $code" }
+            val body = data["body"].orEmpty().ifBlank { "A party activity occurred." }
+            if (code.isNotBlank()) PartyChatPush.showActivity(this, code, title, body)
+            return
+        }
+        if (type != "party_chat") return
         val sender = data["sender"].orEmpty().ifBlank { "Party member" }
         val text = data["text"].orEmpty().ifBlank { "Sent a message" }
         if (code.isBlank()) return
@@ -54,6 +61,34 @@ object PartyChatPush {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { ListenTogether.registerPushToken(token) }
         }
+    }
+
+    internal fun showActivity(context: Context, code: String, title: String, text: String) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(
+                NotificationChannel("party_activity", "Party activity", NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("party_code", code)
+        }
+        val openPending = PendingIntent.getActivity(
+            context, (code + title + text).hashCode(), openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, "party_activity")
+            .setSmallIcon(R.drawable.ic_notification_logo)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_EVENT)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .build()
+        manager.notify((code + title + text + System.currentTimeMillis()).hashCode(), notification)
     }
 
     internal fun show(context: Context, code: String, sender: String, text: String) {
