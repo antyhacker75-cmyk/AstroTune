@@ -943,6 +943,7 @@ object ListenTogether {
             token = membership.token
             prefs.edit().putString(KEY_CODE, membership.code).apply()
             writeStoredToken(membership.token)
+            storeNotificationReplySession(membership.code, serverBase, membership.token)
             clock.reset()
             _state.value = State(
                 code = membership.code,
