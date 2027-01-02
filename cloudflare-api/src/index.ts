@@ -108,7 +108,7 @@ async function sendFcm(env: Env, registrationToken: string, data: Record<string,
       token: registrationToken,
       // Data-only: Android builds the notification locally with an inline Reply action.
       data: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, String(value)])),
-      android: { priority: "HIGH", notification: { channel_id: "party_chat", sound: "default" } },
+      android: { priority: "HIGH" },
     } }),
   });
   if (response.ok) return true;
