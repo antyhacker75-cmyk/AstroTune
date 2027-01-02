@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 type Member = {
   memberId: string; userId: string; deviceId: string; displayName: string;
-  avatarUrl?: string; token: string; isHost: boolean; connected: boolean;
+  avatarUrl?: string; token: string; fcmTokens?: string[]; isHost: boolean; connected: boolean;
   joinedAtMs: number; lastSeenMs: number;
 };
 type Track = {
@@ -58,7 +58,7 @@ async function firebaseAccessToken(env: Env): Promise<string> {
   if (!account.client_email || !account.private_key) throw new Error("Firebase service-account JSON is missing client_email or private_key.");
   const now = Math.floor(Date.now() / 1000);
   const unsigned = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" })) + "." +
-    base64url(JSON.stringify({ iss: account.client_email, scope: "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 }));
+    base64url(JSON.stringify({ iss: account.client_email, scope: "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/userinfo.email", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 }));
   const key = await crypto.subtle.importKey("pkcs8", pemBytes(account.private_key), { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
   const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned));
   const assertion = unsigned + "." + base64url(new Uint8Array(signature));
@@ -93,6 +93,31 @@ async function firebaseDeleteParty(env: Env, code: string): Promise<void> {
   const token = await firebaseAccessToken(env);
   const response = await fetch(firebasePartyUrl(env, code, token), { method: "DELETE" });
   if (!response.ok) throw new Error("Firebase party delete failed (" + response.status + ").");
+}
+
+async function sendFcm(env: Env, registrationToken: string, data: Record<string, string>): Promise<boolean> {
+  if (!env.FB_SERVICE_ACCOUNT_JSON) return false;
+  let account: { project_id?: string };
+  try { account = JSON.parse(env.FB_SERVICE_ACCOUNT_JSON); } catch { return false; }
+  if (!account.project_id) return false;
+  const accessToken = await firebaseAccessToken(env);
+  const response = await fetch("https://fcm.googleapis.com/v1/projects/" + encodeURIComponent(account.project_id) + "/messages:send", {
+    method: "POST",
+    headers: { authorization: "Bearer " + accessToken, "content-type": "application/json" },
+    body: JSON.stringify({ message: {
+      token: registrationToken,
+      notification: { title: data.title || "AstroTune · Party Chat", body: data.body || "New party message" },
+      data: Object.fromEntries(Object.entries(data).map(([key, value]) => [key, String(value)])),
+      android: { priority: "HIGH", notification: { channel_id: "party_chat", sound: "default" } },
+    } }),
+  });
+  if (response.ok) return true;
+  // FCM reports permanently invalid/unregistered tokens with these codes.
+  if (response.status === 404 || response.status === 400) {
+    const detail = await response.text().catch(() => "");
+    if (/UNREGISTERED|registration-token-not-registered|INVALID_ARGUMENT/i.test(detail)) return false;
+  }
+  throw new Error("FCM send failed (" + response.status + ").");
 }
 
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTUVWXYZ";
@@ -306,6 +331,11 @@ export default {
               });
             }
           }
+        } else if (match[2] === "push-token" && (request.method === "POST" || request.method === "DELETE")) {
+          response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/push-token", {
+            method: request.method, headers: { authorization: "Bearer " + bearer(request), "content-type": "application/json" },
+            body: request.method === "POST" || request.method === "DELETE" ? await request.text() : undefined,
+          });
         } else if (!match[2] && request.method === "GET") {
           response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/snapshot", {
             headers: { authorization: "Bearer " + bearer(request) },
@@ -484,8 +514,22 @@ export class PartyRoom extends DurableObject<Env> {
     if (kind === "chat") {
       const textValue = typeof frame.text === "string" ? frame.text.trim().slice(0, 1000) : "";
       if (textValue) {
+        const timestamp = Date.now();
         p.messageCount++;
-        this.broadcast(p, { type: "chat", senderId: member.memberId, sender: member.displayName, text: textValue, timestamp: Date.now() });
+        this.broadcast(p, { type: "chat", senderId: member.memberId, sender: member.displayName, text: textValue, timestamp });
+        await this.save(p);
+        const payload = {
+          title: "AstroTune · " + p.code,
+          body: member.displayName + ": " + textValue,
+          type: "party_chat", partyCode: p.code, senderId: member.memberId,
+          sender: member.displayName, text: textValue, timestamp: String(timestamp),
+        };
+        await Promise.allSettled(p.members
+          .filter((recipient) => recipient.memberId !== member.memberId)
+          .flatMap((recipient) => (recipient.fcmTokens || []).map(async (registrationToken) => {
+            const valid = await sendFcm(this.env, registrationToken, payload);
+            if (!valid) recipient.fcmTokens = (recipient.fcmTokens || []).filter((value) => value !== registrationToken);
+          })));
         await this.save(p);
       }
       return;
@@ -762,6 +806,21 @@ export class PartyRoom extends DurableObject<Env> {
         this.activity(p, joined.member.displayName, "join", "joined the party.");
       }
       return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) });
+    }
+    if (url.pathname === "/push-token" && (request.method === "POST" || request.method === "DELETE")) {
+      const p = await this.load();
+      if (!p) return error(404, "no_such_party", "No party with that code.");
+      const authToken = bearer(request);
+      const member = p.members.find((m) => m.token === authToken);
+      if (!authToken || !member) return error(401, "bad_token", "This device is not a member of that party.");
+      const body = await readJson(request);
+      const registrationToken = typeof body?.token === "string" ? body.token.trim() : "";
+      if (!registrationToken || registrationToken.length > 4096) return error(400, "invalid_fcm_token", "A valid FCM registration token is required.");
+      const tokens = member.fcmTokens || [];
+      if (request.method === "POST") member.fcmTokens = [...new Set([...tokens, registrationToken])].slice(-5);
+      else member.fcmTokens = tokens.filter((value) => value !== registrationToken);
+      await this.save(p);
+      return json({ ok: true });
     }
     if (url.pathname === "/snapshot" && request.method === "GET") {
       const p = await this.load();
