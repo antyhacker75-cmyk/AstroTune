@@ -44,6 +44,32 @@ Keep Firebase Realtime Database rules closed until server-side Firebase access
 has been implemented and tested. Never commit a service-account JSON file or
 put its contents in frontend code.
 
+## Music recognition (AudD)
+
+The Worker exposes `POST /api/music/recognize` for short microphone clips.
+The Android app uploads an `audio` multipart field; the Worker forwards it to
+AudD and returns only the track metadata needed by AstroTune. The AudD token is
+read from a Worker secret and is never shipped in the APK.
+
+Configure the secret in the Cloudflare Worker before enabling the feature:
+
+```sh
+npx wrangler secret put AUDD_API_TOKEN
+```
+
+The endpoint accepts audio files up to 2 MB and limits each source IP to ten
+recognition requests per 24 hours. It returns `503 recognition_not_configured`
+until the secret is configured, `429 recognition_rate_limited` after the
+limit, `{ "status": "not_found", "result": null }` when no match is found,
+or a normalized result containing title, artist, album, artwork and provider
+links. AudD's standard endpoint is intended for short clips (approximately
+12 seconds maximum); the client should record a short sample only.
+
+The provider token is a paid-service credential. Do not commit it, add it to
+`wrangler.jsonc`, or embed it in Android BuildConfig. AudD documents a
+limited test token for development, but that shared test quota is not a
+production credential.
+
 ## Cloudflare configuration
 
 The Wrangler configuration declares SQLite-backed Durable Object classes.

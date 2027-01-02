@@ -3386,6 +3386,8 @@ private fun BitChordApp(
                                     onConfirmRestore = { driveAlerts.restore = it },
                                     onDone = { navigator.pop() },
                                 )
+                            } else if (pageRoute == AppRoute.RecognizeMusic) {
+                                RecognizeMusicScreen(contentPadding = listPadding)
                             } else if (pageRoute == AppRoute.ListenTogether) {
                                 ListenTogetherScreen(
                                     signedIn = signedIn,
@@ -3831,6 +3833,7 @@ private fun BitChordApp(
                                     scrollResetTrigger = searchScrollReset,
                                     focusRequested = searchFocusRequested,
                                     onFocusHandled = { searchFocusRequested = false },
+                                    onRecognizeMusic = { navigator.push(AppRoute.RecognizeMusic) },
                                     // Search hits are alternatives to each other, not a running
                                     // order — play the one tapped and build a station from it.
                                     onSongClick = { songs, index ->
@@ -4157,6 +4160,7 @@ private fun BitChordApp(
                             AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
                             AppRoute.Sources -> stringResource(R.string.sources)
                             AppRoute.ListenTogether -> stringResource(R.string.listen_together)
+                            AppRoute.RecognizeMusic -> "Recognize Music"
                             AppRoute.WearOs -> stringResource(R.string.wear_os_page_title)
                             AppRoute.Connect -> stringResource(R.string.connect_to_pc)
                             AppRoute.DriveBackup -> stringResource(R.string.drive_backup_title)

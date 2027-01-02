@@ -22,23 +22,27 @@ class PartyHostOnlyControlTest {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun member(id: String, host: Boolean) = PartyMember(
+    private fun member(id: String, host: Boolean, canControlMusic: Boolean = host) = PartyMember(
         memberId = id,
         displayName = id,
         isHost = host,
+        canControlMusic = canControlMusic,
     )
 
     private fun state(
         code: String? = "ABC123",
-        you: PartyMember? = member("me", host = false),
+        you: PartyMember? = null,
         hostOnly: Boolean = false,
-    ) = ListenTogether.State(
+    ): ListenTogether.State {
+        val currentMember = you ?: member("me", host = false, canControlMusic = !hostOnly)
+        return ListenTogether.State(
         code = code,
-        you = you,
-        members = listOfNotNull(you),
+        you = currentMember,
+        members = listOfNotNull(currentMember),
         hostOnlyControl = hostOnly,
         playback = PartyPlayback(),
     )
+    }
 
     @Test
     fun `a listener is locked out while the host holds the controls`() {
