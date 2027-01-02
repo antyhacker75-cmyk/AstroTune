@@ -207,7 +207,7 @@ function partyWire(p: PartyState) {
   return {
     code: p.code, createdAtMs: p.createdAtMs, maxMembers: p.maxMembers,
     hostOnlyControl: p.hostOnlyControl,
-    members: members.map((m) => { const { token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe } = m; return { ...safe, canControlMusic: !p.hostOnlyControl || m.isHost || (p.musicControllerIds || []).includes(m.memberId) }; }),
+    members: members.map((m) => { const { token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe } = m; return { ...safe, canControlMusic: !p.hostOnlyControl || m.isHost || (p.musicControllerIds || []).includes(m.memberId), hasMusicControlAccess: (p.musicControllerIds || []).includes(m.memberId) }; }),
     playback: playbackWire(p.playback, now),
     queue: { seq: p.playback.queueSeq, index: p.playback.queueIndex, items: p.playback.queue },
     serverMs: now,
@@ -442,7 +442,7 @@ export class PartyRoom extends DurableObject<Env> {
   private memberWire(m: Member, p?: PartyState) {
     const { token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe } = m;
     const allowed = !p?.hostOnlyControl || m.isHost || (p.musicControllerIds || []).includes(m.memberId);
-    return { ...safe, canControlMusic: allowed };
+    return { ...safe, canControlMusic: allowed, hasMusicControlAccess: (p?.musicControllerIds || []).includes(m.memberId) };
   }
   private async join(p: PartyState, body: Record<string, unknown>): Promise<{ member: Member; token: string }> {
     const now = Date.now();
@@ -584,6 +584,7 @@ export class PartyRoom extends DurableObject<Env> {
     const touchQueue = () => { p.playback.queueSeq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
     let failure: { error: string; message: string } | null = null;
     let removedMemberName = "";
+    let removedMemberTokens: string[] = [];
     let permissionMemberName = "";
     let permissionGranted = false;
     let transferredHostName = "";
@@ -752,6 +753,7 @@ export class PartyRoom extends DurableObject<Env> {
           else {
             const removed = p.members[index];
             removedMemberName = removed.displayName;
+            removedMemberTokens = [...(removed.fcmTokens || [])];
             p.kickedMembers = [...(p.kickedMembers || []).filter(x => x.deviceId !== removed.deviceId), {
               deviceId: removed.deviceId, displayName: removed.displayName, kickedAtMs: now,
             }].slice(-50);
@@ -789,6 +791,10 @@ export class PartyRoom extends DurableObject<Env> {
     else if (action === "transferHost") detail = "transferred host ownership to " + transferredHostName + ".";
     if (detail && !automaticAdvance && !duplicateTrackEcho) {
       await this.activity(p, member.displayName, action, detail);
+      if (action === "kick" && removedMemberTokens.length) {
+        const payload = { title: "AstroTune · " + p.code, body: "You were removed from this party by " + member.displayName + ".", type: "party_activity", partyCode: p.code, actor: member.displayName, eventType: "kick", detail: "removed you from the party." };
+        await Promise.allSettled(removedMemberTokens.map((registrationToken) => sendFcm(this.env, registrationToken, payload)));
+      }
       await this.save(p);
     }
   }
