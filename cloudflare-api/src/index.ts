@@ -207,7 +207,7 @@ function partyWire(p: PartyState) {
   return {
     code: p.code, createdAtMs: p.createdAtMs, maxMembers: p.maxMembers,
     hostOnlyControl: p.hostOnlyControl,
-    members: members.map(({ token: _token, deviceId: _deviceId, ...safe }) => safe),
+    members: members.map(({ token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe }) => safe),
     playback: playbackWire(p.playback, now),
     queue: { seq: p.playback.queueSeq, index: p.playback.queueIndex, items: p.playback.queue },
     serverMs: now,
@@ -305,7 +305,7 @@ export default {
         }
       }
     } else {
-      const match = url.pathname.match(/^\/api\/parties\/([^/]+)(?:\/(join|preview|leave|push-token))?$/);
+      const match = url.pathname.match(/^\/api\/parties\/([^/]+)(?:\/(join|preview|leave|push-token|chat\\/reply))?$/);
       if (match) {
         const code = normalizeCode(decodeURIComponent(match[1]));
         if (code.length !== 6) response = error(404, "no_such_party", "No party with that code.");
@@ -335,6 +335,11 @@ export default {
           response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/push-token", {
             method: request.method, headers: { authorization: "Bearer " + bearer(request), "content-type": "application/json" },
             body: request.method === "POST" || request.method === "DELETE" ? await request.text() : undefined,
+          });
+        } else if (match[2] === "chat/reply" && request.method === "POST") {
+          response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/chat/reply", {
+            method: "POST", headers: { authorization: "Bearer " + bearer(request), "content-type": "application/json" },
+            body: await request.text(),
           });
         } else if (!match[2] && request.method === "GET") {
           response = await env.PARTIES.get(env.PARTIES.idFromName(code)).fetch("https://party.internal/snapshot", {
@@ -435,7 +440,7 @@ export class PartyRoom extends DurableObject<Env> {
     await updateDirectory(this.env, "upsert", summary(p));
   }
   private memberWire(m: Member) {
-    const { token: _token, deviceId: _deviceId, ...safe } = m;
+    const { token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe } = m;
     return safe;
   }
   private async join(p: PartyState, body: Record<string, unknown>): Promise<{ member: Member; token: string }> {
@@ -806,6 +811,32 @@ export class PartyRoom extends DurableObject<Env> {
         this.activity(p, joined.member.displayName, "join", "joined the party.");
       }
       return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) });
+    }
+    if (url.pathname === "/chat/reply" && request.method === "POST") {
+      const p = await this.load();
+      if (!p) return error(404, "no_such_party", "No party with that code.");
+      const authToken = bearer(request);
+      const member = p.members.find((m) => m.token === authToken);
+      if (!authToken || !member) return error(401, "bad_token", "This device is not a member of that party.");
+      const body = await readJson(request);
+      const textValue = typeof body?.text === "string" ? body.text.trim().slice(0, 1000) : "";
+      if (!textValue) return error(400, "empty_message", "Reply text is required.");
+      const timestamp = Date.now();
+      p.messageCount++;
+      this.broadcast(p, { type: "chat", senderId: member.memberId, sender: member.displayName, text: textValue, timestamp });
+      await this.save(p);
+      const payload = {
+        title: "AstroTune · " + p.code, body: member.displayName + ": " + textValue,
+        type: "party_chat", partyCode: p.code, senderId: member.memberId,
+        sender: member.displayName, text: textValue, timestamp: String(timestamp),
+      };
+      await Promise.allSettled(p.members.filter((recipient) => recipient.memberId !== member.memberId)
+        .flatMap((recipient) => (recipient.fcmTokens || []).map(async (registrationToken) => {
+          const valid = await sendFcm(this.env, registrationToken, payload);
+          if (!valid) recipient.fcmTokens = (recipient.fcmTokens || []).filter((value) => value !== registrationToken);
+        })));
+      await this.save(p);
+      return json({ ok: true, timestamp });
     }
     if (url.pathname === "/push-token" && (request.method === "POST" || request.method === "DELETE")) {
       const p = await this.load();
