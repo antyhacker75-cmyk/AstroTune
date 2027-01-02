@@ -41,7 +41,6 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -55,7 +54,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import com.music.astrotune.ui.components.IosSwitch
+import com.music.astrotune.ui.components.LocalLiquidGlassEnabled
+import com.music.astrotune.ui.components.isGlassSupported
 import com.music.astrotune.ui.components.liquidGlass
+import com.music.astrotune.ui.components.lightweightLiquidGlass
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -958,7 +960,14 @@ private fun InAParty(
             else -> "They will remain in the party but will no longer be able to control shared playback while host-only control is enabled."
         }
         AlertDialog(
-            modifier = Modifier.liquidGlass(shape = RoundedCornerShape(28.dp)),
+            modifier = if (LocalLiquidGlassEnabled.current && isGlassSupported()) {
+                Modifier.liquidGlass(shape = RoundedCornerShape(28.dp))
+            } else {
+                Modifier.lightweightLiquidGlass(
+                    shape = RoundedCornerShape(28.dp),
+                    fallbackColor = MaterialTheme.colorScheme.surface,
+                )
+            },
             onDismissRequest = { pendingMemberAction = null },
             title = { Text(actionTitle) },
             text = { Text(actionBody) },
@@ -1149,7 +1158,14 @@ private fun MemberRow(
                 DropdownMenu(
                     expanded = actionsExpanded,
                     onDismissRequest = { actionsExpanded = false },
-                    modifier = Modifier.liquidGlass(shape = RoundedCornerShape(18.dp)),
+                    modifier = if (LocalLiquidGlassEnabled.current && isGlassSupported()) {
+                        Modifier.liquidGlass(shape = RoundedCornerShape(18.dp))
+                    } else {
+                        Modifier.lightweightLiquidGlass(
+                            shape = RoundedCornerShape(18.dp),
+                            fallbackColor = MaterialTheme.colorScheme.surface,
+                        )
+                    },
                     shape = RoundedCornerShape(18.dp),
                     containerColor = Color.Transparent,
                     tonalElevation = 0.dp,
