@@ -278,6 +278,14 @@ fun ListenTogetherScreen(
     pendingServerSwitchInvite?.let { (codeToJoin, serverToSet) ->
         val isSwitchToOfficial = serverToSet.isBlank()
         AlertDialog(
+            modifier = if (LocalLiquidGlassEnabled.current && isGlassSupported()) {
+                Modifier.liquidGlass(shape = RoundedCornerShape(28.dp))
+            } else {
+                Modifier.lightweightLiquidGlass(
+                    shape = RoundedCornerShape(28.dp),
+                    fallbackColor = MaterialTheme.colorScheme.surface,
+                )
+            },
             onDismissRequest = {
                 pendingServerSwitchInvite = null
                 onInviteHandled()
