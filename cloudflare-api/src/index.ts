@@ -305,7 +305,7 @@ export default {
         }
       }
     } else {
-      const match = url.pathname.match(/^\/api\/parties\/([^/]+)(?:\/(join|preview|leave|push-token|chat\\/reply))?$/);
+      const match = url.pathname.match(/^\/api\/parties\/([^/]+)(?:\/(join|preview|leave|push-token|chat\/reply))?$/);
       if (match) {
         const code = normalizeCode(decodeURIComponent(match[1]));
         if (code.length !== 6) response = error(404, "no_such_party", "No party with that code.");
