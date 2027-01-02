@@ -13,6 +13,7 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.core.app.RemoteInput
 import coil3.ImageLoader
 import coil3.request.ImageRequest
+import coil3.request.SuccessResult
 import coil3.toBitmap
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -163,9 +164,8 @@ object PartyChatPush {
                         val request = ImageRequest.Builder(context)
                             .data(lineAvatarUrl)
                             .size(96)
-                            .allowHardware(false)
                             .build()
-                        ImageLoader(context).execute(request).drawable?.toBitmap()
+                        (ImageLoader(context).execute(request) as? SuccessResult)?.drawable?.toBitmap()
                     }.getOrNull()
                     if (bitmap != null) personBuilder.setIcon(IconCompat.createWithBitmap(bitmap))
                 }
