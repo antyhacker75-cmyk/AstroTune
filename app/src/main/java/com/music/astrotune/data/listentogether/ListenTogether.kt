@@ -1416,7 +1416,10 @@ object ListenTogether {
                 val sender = frame["sender"]?.jsonPrimitive?.content ?: "Unknown"
                 val text = frame["text"]?.jsonPrimitive?.content ?: ""
                 val timestamp = frame["timestamp"]?.jsonPrimitive?.content?.toLongOrNull() ?: System.currentTimeMillis()
-                _messages.update { it + ChatMessage(sender, text, timestamp) }
+                val avatarUrl = _state.value.members
+                    .firstOrNull { it.displayName == sender }
+                    ?.avatarUrl
+                _messages.update { it + ChatMessage(sender, text, timestamp, avatarUrl) }
             }
 
             "welcome" -> {
