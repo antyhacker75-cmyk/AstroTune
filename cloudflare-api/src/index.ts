@@ -32,6 +32,8 @@ interface Env {
   ALLOWED_ORIGINS?: string;
   FB_DATABASE_URL?: string;
   FB_SERVICE_ACCOUNT_JSON?: string;
+  /** AudD token is a Worker secret; never put it in the Android APK. */
+  AUDD_API_TOKEN?: string;
 }
 
 // Firebase Admin REST authentication. The service-account JSON is stored only as a Worker secret.
@@ -247,7 +249,74 @@ export default {
     }
     const url = new URL(request.url);
     let response: Response;
-    if (url.pathname === "/healthz" && request.method === "GET") {
+    if (url.pathname === "/api/music/recognize" && request.method === "POST") {
+      if (!env.AUDD_API_TOKEN) {
+        response = error(503, "recognition_not_configured", "Music recognition is not configured on this server yet.");
+      } else {
+        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+        const limiterId = env.DIRECTORY.idFromName("active-parties");
+        const limitResponse = await env.DIRECTORY.get(limiterId).fetch(
+          "https://directory.internal/allow-recognition?ip=" + encodeURIComponent(ip)
+        );
+        const limit = await limitResponse.json<{ allowed: boolean }>();
+        if (!limit.allowed) {
+          response = error(429, "recognition_rate_limited", "Recognition limit reached for this network. Please try again tomorrow.");
+        } else {
+          try {
+            const incoming = await request.formData();
+            const audio = incoming.get("audio");
+            if (!(audio instanceof File) || audio.size < 1 || audio.size > 2 * 1024 * 1024) {
+              response = error(422, "invalid_audio", "Send an audio clip between 1 byte and 2 MB in the audio field.");
+            } else {
+              const upstreamForm = new FormData();
+              upstreamForm.set("api_token", env.AUDD_API_TOKEN);
+              upstreamForm.set("file", audio, "astrotune-recognition.m4a");
+              upstreamForm.set("return", "apple_music,spotify");
+              const upstream = await fetch("https://api.audd.io/", {
+                method: "POST",
+                body: upstreamForm,
+              });
+              if (!upstream.ok) {
+                response = error(502, "recognition_provider_error", "The music recognition provider could not process this request.");
+              } else {
+                const payload = await upstream.json<{
+                  status?: string;
+                  error?: { error_message?: string };
+                  result?: {
+                    title?: string; artist?: string; album?: string; release_date?: string;
+                    timecode?: string; song_link?: string;
+                    apple_music?: { url?: string; artwork?: { url?: string } };
+                    spotify?: { external_urls?: { spotify?: string } };
+                  } | null;
+                }>();
+                if (payload.status !== "success") {
+                  response = error(502, "recognition_provider_error", "The music recognition provider returned an error.");
+                } else if (!payload.result?.title || !payload.result?.artist) {
+                  response = json({ status: "not_found", result: null });
+                } else {
+                  response = json({
+                    status: "success",
+                    result: {
+                      title: payload.result.title,
+                      artist: payload.result.artist,
+                      album: payload.result.album || null,
+                      releaseDate: payload.result.release_date || null,
+                      timecode: payload.result.timecode || null,
+                      artworkUrl: payload.result.apple_music?.artwork?.url || null,
+                      songLink: payload.result.song_link || null,
+                      appleMusicUrl: payload.result.apple_music?.url || null,
+                      spotifyUrl: payload.result.spotify?.external_urls?.spotify || null,
+                    },
+                  });
+                }
+              }
+            }
+          } catch {
+            response = error(400, "invalid_audio_request", "The audio upload could not be read.");
+          }
+        }
+      }
+    } else if (url.pathname === "/healthz" && request.method === "GET") {
       response = json({ ok: true, service: "astrotune-api", firebaseConfigured: Boolean(env.FB_SERVICE_ACCOUNT_JSON), serverMs: Date.now() });
     } else if (url.pathname === "/api/time" && request.method === "GET") {
       response = json({ serverMs: Date.now() });
@@ -379,6 +448,20 @@ export class PartyDirectory extends DurableObject<Env> {
         return json({ allowed: true });
       }
       if (previous.count >= 2) return json({ allowed: false });
+      await this.ctx.storage.put(key, { startedAt: previous.startedAt, count: previous.count + 1 });
+      return json({ allowed: true });
+    }
+    if (url.pathname === "/allow-recognition" && request.method === "GET") {
+      const ip = url.searchParams.get("ip") || "unknown";
+      const key = "recognition-rate:" + ip;
+      const now = Date.now();
+      const previous = await this.ctx.storage.get<{ startedAt: number; count: number }>(key);
+      // Keep the public endpoint bounded so a leaked client URL cannot drain the provider quota.
+      if (!previous || now - previous.startedAt >= 86_400_000) {
+        await this.ctx.storage.put(key, { startedAt: now, count: 1 });
+        return json({ allowed: true });
+      }
+      if (previous.count >= 10) return json({ allowed: false });
       await this.ctx.storage.put(key, { startedAt: previous.startedAt, count: previous.count + 1 });
       return json({ allowed: true });
     }
