@@ -1129,8 +1129,8 @@ private fun MemberRow(
         if (canManage) {
             Column(horizontalAlignment = Alignment.End) {
                 TextButton(onClick = onTransferHost) { Text("Make host") }
-                TextButton(onClick = { onSetMusicAccess(!member.canControlMusic) }) {
-                    Text(if (member.canControlMusic) "Revoke music" else "Allow music")
+                TextButton(onClick = { onSetMusicAccess(!member.hasMusicControlAccess) }) {
+                    Text(if (member.hasMusicControlAccess) "Revoke music" else "Allow music")
                 }
                 TextButton(onClick = onKick) { Text(stringResource(R.string.listen_together_remove)) }
             }
