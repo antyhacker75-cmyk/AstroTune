@@ -328,6 +328,9 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.1")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // Firebase Cloud Messaging for party chat push notifications.
+    implementation(platform("com.google.firebase:firebase-bom:34.7.0"))
+    implementation("com.google.firebase:firebase-messaging")
     // Spotify's sign-in: client hints, the X-Requested-With allowlist and a
     // document-start script, none of which the platform WebView API exposes.
     implementation("androidx.webkit:webkit:1.14.0")
