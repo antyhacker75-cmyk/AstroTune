@@ -11,7 +11,7 @@ type Track = {
 };
 type PartyState = {
   code: string; createdAtMs: number; touchedAtMs: number; maxMembers: number;
-  hostOnlyControl: boolean; messageCount: number; members: Member[];
+  hostOnlyControl: boolean; musicControllerIds?: string[]; messageCount: number; members: Member[];
   kickedMembers?: { deviceId: string; displayName: string; kickedAtMs: number }[];
   recentActivities?: { id: string; action: string; by: string; detail: string; atMs: number }[];
   playback: {
@@ -207,7 +207,7 @@ function partyWire(p: PartyState) {
   return {
     code: p.code, createdAtMs: p.createdAtMs, maxMembers: p.maxMembers,
     hostOnlyControl: p.hostOnlyControl,
-    members: members.map(({ token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe }) => safe),
+    members: members.map((m) => { const { token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe } = m; return { ...safe, canControlMusic: !p.hostOnlyControl || m.isHost || (p.musicControllerIds || []).includes(m.memberId) }; }),
     playback: playbackWire(p.playback, now),
     queue: { seq: p.playback.queueSeq, index: p.playback.queueIndex, items: p.playback.queue },
     serverMs: now,
@@ -439,9 +439,10 @@ export class PartyRoom extends DurableObject<Env> {
     await firebaseWriteParty(this.env, p);
     await updateDirectory(this.env, "upsert", summary(p));
   }
-  private memberWire(m: Member) {
+  private memberWire(m: Member, p?: PartyState) {
     const { token: _token, deviceId: _deviceId, fcmTokens: _fcmTokens, ...safe } = m;
-    return safe;
+    const allowed = !p?.hostOnlyControl || m.isHost || (p.musicControllerIds || []).includes(m.memberId);
+    return { ...safe, canControlMusic: allowed };
   }
   private async join(p: PartyState, body: Record<string, unknown>): Promise<{ member: Member; token: string }> {
     const now = Date.now();
@@ -475,10 +476,16 @@ export class PartyRoom extends DurableObject<Env> {
       }
     }
   }
-  private activity(p: PartyState, actor: string, action: string, detail: string) {
+  private async activity(p: PartyState, actor: string, action: string, detail: string) {
     const event = { id: randomHex(12), action, by: actor, detail, atMs: Date.now() };
     p.recentActivities = [...(p.recentActivities || []), event].slice(-100);
     this.broadcast(p, { type: "activity", ...event });
+    const payload = { title: "AstroTune · " + p.code, body: actor + " " + detail, type: "party_activity", partyCode: p.code, actor, eventType: action, detail };
+    const sends = p.members.filter((m) => m.displayName !== actor).flatMap((m) => (m.fcmTokens || []).map(async (registrationToken) => {
+      try { const valid = await sendFcm(this.env, registrationToken, payload); if (!valid) m.fcmTokens = (m.fcmTokens || []).filter((v) => v !== registrationToken); }
+      catch (cause) { console.error("[AstroTune FCM] Activity notification failed.", { partyCode: p.code, eventType: action, error: cause instanceof Error ? cause.message : String(cause) }); }
+    }));
+    await Promise.allSettled(sends);
   }
   private stateFrame(p: PartyState) {
     return { type: "state", playback: playbackWire(p.playback, Date.now()), serverMs: Date.now() };
@@ -555,7 +562,8 @@ export class PartyRoom extends DurableObject<Env> {
     if (kind !== "control") return;
     const action = typeof frame.action === "string" ? frame.action : "";
     const hostRestricted = new Set(["play","pause","seek","setTrack","setQueue","queueAdd","queueRemove","queueClear","queueMove","next","previous","setAutoplay"]);
-    if (p.hostOnlyControl && !member.isHost && hostRestricted.has(action)) {
+    const canControlMusic = !p.hostOnlyControl || member.isHost || (p.musicControllerIds || []).includes(member.memberId);
+    if (!canControlMusic && hostRestricted.has(action)) {
       ws.send(JSON.stringify({ type: "error", error: "host_only", message: "Only the host can control the music in this party." }));
       return;
     }
@@ -576,6 +584,9 @@ export class PartyRoom extends DurableObject<Env> {
     const touchQueue = () => { p.playback.queueSeq++; p.playback.updatedBy = member.memberId; p.playback.updatedAtMs = Date.now(); };
     let failure: { error: string; message: string } | null = null;
     let removedMemberName = "";
+    let permissionMemberName = "";
+    let permissionGranted = false;
+    let transferredHostName = "";
     let automaticAdvance = false;
     let duplicateTrackEcho = false;
     switch (action) {
@@ -701,6 +712,37 @@ export class PartyRoom extends DurableObject<Env> {
         else if (typeof frame.enabled !== "boolean") failure = { error: "invalid_control_policy", message: "Host-only control must be enabled or disabled." };
         else p.hostOnlyControl = frame.enabled;
         break;
+      case "setMusicControllerAccess": {
+        if (!member.isHost) failure = { error: "host_only", message: "Only the host can grant or revoke music control." };
+        else if (typeof frame.memberId !== "string" || typeof frame.enabled !== "boolean") failure = { error: "invalid_member", message: "Choose a member and whether to grant access." };
+        else {
+          const target = p.members.find((m) => m.memberId === frame.memberId && !m.isHost);
+          if (!target) failure = { error: "not_found", message: "That listener is no longer in this party." };
+          else {
+            const ids = new Set(p.musicControllerIds || []);
+            if (frame.enabled) ids.add(target.memberId); else ids.delete(target.memberId);
+            p.musicControllerIds = [...ids];
+            permissionMemberName = target.displayName;
+            permissionGranted = frame.enabled;
+          }
+        }
+        break;
+      }
+      case "transferHost": {
+        if (!member.isHost) failure = { error: "host_only", message: "Only the current host can transfer ownership." };
+        else if (typeof frame.memberId !== "string" || frame.memberId === member.memberId) failure = { error: "invalid_member", message: "Choose another listener as the new host." };
+        else {
+          const target = p.members.find((m) => m.memberId === frame.memberId);
+          if (!target) failure = { error: "not_found", message: "That listener is no longer in this party." };
+          else {
+            member.isHost = false;
+            target.isHost = true;
+            p.musicControllerIds = (p.musicControllerIds || []).filter((id) => id !== target.memberId);
+            transferredHostName = target.displayName;
+          }
+        }
+        break;
+      }
       case "kick": {
         if (!member.isHost) failure = { error: "host_only", message: "Only the host can remove listeners." };
         else if (typeof frame.memberId !== "string" || frame.memberId === member.memberId) failure = { error: "invalid_member", message: "Choose another listener to remove." };
@@ -713,6 +755,7 @@ export class PartyRoom extends DurableObject<Env> {
             p.kickedMembers = [...(p.kickedMembers || []).filter(x => x.deviceId !== removed.deviceId), {
               deviceId: removed.deviceId, displayName: removed.displayName, kickedAtMs: now,
             }].slice(-50);
+            p.musicControllerIds = (p.musicControllerIds || []).filter((id) => id !== removed.memberId);
             p.members.splice(index,1);
             for (const peer of this.ctx.getWebSockets()) {
               const att = peer.deserializeAttachment() as { memberId?: string } | null;
@@ -728,7 +771,7 @@ export class PartyRoom extends DurableObject<Env> {
     await this.save(p);
     if (p.playback.queueSeq !== beforeQueueSeq) this.broadcast(p, this.queueFrame(p));
     this.broadcast(p, this.stateFrame(p));
-    if (["kick","setMaxMembers","setHostOnlyControl"].includes(action)) this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
+    if (["kick","setMaxMembers","setHostOnlyControl","setMusicControllerAccess","transferHost"].includes(action)) this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m, p)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
     let detail = "";
     const song = p.playback.track?.title?.trim() || "the song";
     if (action === "kick") detail = "removed " + removedMemberName + " from the party.";
@@ -742,8 +785,10 @@ export class PartyRoom extends DurableObject<Env> {
       detail = "added " + (names.length ? names.join(", ") : "a song") + " to the queue.";
     } else if (action === "setQueue") detail = "updated the playlist.";
     else if (action === "setHostOnlyControl") detail = (p.hostOnlyControl ? "turned on" : "turned off") + " host-only control.";
+    else if (action === "setMusicControllerAccess") detail = (permissionGranted ? "granted music control access to " : "revoked music control access from ") + permissionMemberName + ".";
+    else if (action === "transferHost") detail = "transferred host ownership to " + transferredHostName + ".";
     if (detail && !automaticAdvance && !duplicateTrackEcho) {
-      this.activity(p, member.displayName, action, detail);
+      await this.activity(p, member.displayName, action, detail);
       await this.save(p);
     }
   }
@@ -782,7 +827,7 @@ export class PartyRoom extends DurableObject<Env> {
       const p: PartyState = {
         code: String(body.code || ""), createdAtMs: now, touchedAtMs: now,
         maxMembers: Number.isInteger(body.maxMembers) ? Number(body.maxMembers) : 5,
-        hostOnlyControl: false, messageCount: 0, members: [], kickedMembers: [],
+        hostOnlyControl: false, musicControllerIds: [], messageCount: 0, members: [], kickedMembers: [],
         playback: {
           seq: 0, track: null, queue: [], queueIndex: -1, queueSeq: 0,
           isPlaying: false, positionMs: 0, anchorMs: now, updatedBy: null,
@@ -805,14 +850,14 @@ export class PartyRoom extends DurableObject<Env> {
       const kicked = (p.kickedMembers || []).find((m) => m.deviceId === attemptedDeviceId);
       if (kicked) {
         const attemptedName = String(body.displayName || kicked.displayName).trim().slice(0, 80) || kicked.displayName;
-        this.activity(p, attemptedName, "join_rejected", "tried to rejoin after being removed from the party.");
+        await this.activity(p, attemptedName, "join_rejected", "tried to rejoin after being removed from the party.");
         await this.save(p);
         return error(403, "kicked_from_party", "The host removed this device from the party. You cannot rejoin this party.");
       }
       if (!existing && p.members.length >= p.maxMembers) {
         const attemptedName = String(body.displayName || "").trim().slice(0, 80);
         if (attemptedName) {
-          this.activity(p, attemptedName, "join_rejected", "tried to join, but the party is full.");
+          await this.activity(p, attemptedName, "join_rejected", "tried to join, but the party is full.");
           await this.save(p);
         }
         return error(409, "party_full", "This party is full (" + p.maxMembers + " devices).");
@@ -821,7 +866,7 @@ export class PartyRoom extends DurableObject<Env> {
       await this.save(p);
       if (!existing) {
         this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
-        this.activity(p, joined.member.displayName, "join", "joined the party.");
+        await this.activity(p, joined.member.displayName, "join", "joined the party.");
       }
       return json({ code: p.code, token: joined.token, you: this.memberWire(joined.member), party: partyWire(p) });
     }
@@ -911,11 +956,12 @@ export class PartyRoom extends DurableObject<Env> {
       const index = p.members.findIndex((m) => m.token === token);
       if (!token || index < 0) return error(401, "bad_token", "This device is not a member of that party.");
       const [removed] = p.members.splice(index, 1);
-      if (removed.isHost && p.members.length) p.members[0].isHost = true;
+      if (removed.isHost && p.members.length) { p.members[0].isHost = true; await this.activity(p, p.members[0].displayName, "host_transfer", "became the host after the previous host left."); }
+      p.musicControllerIds = (p.musicControllerIds || []).filter((id) => p.members.some((m) => m.memberId === id));
       if (p.members.length) {
         await this.save(p);
         this.broadcast(p, { type: "members", members: p.members.map(m => this.memberWire(m)), maxMembers: p.maxMembers, hostOnlyControl: p.hostOnlyControl });
-        this.activity(p, removed.displayName, "leave", "left the party.");
+        await this.activity(p, removed.displayName, "leave", "left the party.");
         await this.save(p);
       }
       if (!p.members.length) {
