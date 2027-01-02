@@ -1178,6 +1178,33 @@ object ListenTogether {
         })
     }
 
+    /** Register this installation's FCM token against its authenticated party membership. */
+    suspend fun registerPushToken(registrationToken: String) {
+        val code = _state.value.code ?: return
+        val held = token ?: return
+        val base = activePartyServerBase ?: return
+        val response = http.post("$base/api/parties/$code/push-token") {
+            header("Authorization", "Bearer $held")
+            contentType(ContentType.Application.Json)
+            setBody(mapOf("token" to registrationToken))
+        }
+        if (!response.status.isSuccess()) throw response.toPartyException()
+    }
+
+    /** Sends a notification's inline reply through the same party chat stream. */
+    suspend fun sendNotificationReply(code: String, text: String) {
+        val state = _state.value
+        if (state.code != code) throw PartyException("party_not_active", "Open AstroTune and rejoin this party before replying.")
+        val held = token ?: throw PartyException("party_not_active", "Your party session has expired.")
+        val base = activePartyServerBase ?: throw PartyException("no_server", "Party server unavailable.")
+        val response = http.post("$base/api/parties/$code/chat/reply") {
+            header("Authorization", "Bearer $held")
+            contentType(ContentType.Application.Json)
+            setBody(mapOf("text" to text))
+        }
+        if (!response.status.isSuccess()) throw response.toPartyException()
+    }
+
     /**
      * A resume this device has accepted but is not allowed to perform yet.
      *
