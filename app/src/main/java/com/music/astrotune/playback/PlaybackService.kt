@@ -9476,6 +9476,7 @@ class PlaybackService : MediaLibraryService() {
         val speed = AppSettings.playbackSpeed.value
         val audioQuality = discordAudioQualityLine(NerdStats.current.value)
             .takeIf { AppSettings.discordShowAudioQuality.value }
+        val partyInviteUrl = ListenTogether.state.value.code?.let(ListenTogether::inviteLink)
 
         discordUpdateJob?.cancel()
         discordPresenceUp = true
@@ -9494,6 +9495,7 @@ class PlaybackService : MediaLibraryService() {
                 activityType = AppSettings.discordActivityType.value,
                 activityName = AppSettings.discordActivityName.value,
                 audioQuality = audioQuality,
+                partyInviteUrl = partyInviteUrl,
             ).onFailure {
                 TrackLog.d("BitChord", "Discord presence failed: ${it.message}", about = song.videoId)
             }
