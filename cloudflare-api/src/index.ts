@@ -529,12 +529,25 @@ export class PartyRoom extends DurableObject<Env> {
           type: "party_chat", partyCode: p.code, senderId: member.memberId,
           sender: member.displayName, text: textValue, timestamp: String(timestamp),
         };
-        await Promise.allSettled(p.members
-          .filter((recipient) => recipient.memberId !== member.memberId)
+        const pushTargets = p.members.filter((recipient) => recipient.memberId !== member.memberId)
           .flatMap((recipient) => (recipient.fcmTokens || []).map(async (registrationToken) => {
-            const valid = await sendFcm(this.env, registrationToken, payload);
-            if (!valid) recipient.fcmTokens = (recipient.fcmTokens || []).filter((value) => value !== registrationToken);
-          })));
+            try {
+              const valid = await sendFcm(this.env, registrationToken, payload);
+              if (!valid) {
+                recipient.fcmTokens = (recipient.fcmTokens || []).filter((value) => value !== registrationToken);
+                console.warn("[AstroTune FCM] Removed an invalid registration token.", { partyCode: p.code });
+              } else {
+                console.log("[AstroTune FCM] Chat notification accepted by FCM.", { partyCode: p.code });
+              }
+            } catch (cause) {
+              console.error("[AstroTune FCM] Chat notification send failed.", {
+                partyCode: p.code,
+                error: cause instanceof Error ? cause.message : String(cause),
+              });
+            }
+          }));
+        console.log("[AstroTune FCM] Chat notification fanout.", { partyCode: p.code, targetCount: pushTargets.length });
+        await Promise.allSettled(pushTargets);
         await this.save(p);
       }
       return;
@@ -830,11 +843,25 @@ export class PartyRoom extends DurableObject<Env> {
         type: "party_chat", partyCode: p.code, senderId: member.memberId,
         sender: member.displayName, text: textValue, timestamp: String(timestamp),
       };
-      await Promise.allSettled(p.members.filter((recipient) => recipient.memberId !== member.memberId)
+      const pushTargets = p.members.filter((recipient) => recipient.memberId !== member.memberId)
         .flatMap((recipient) => (recipient.fcmTokens || []).map(async (registrationToken) => {
-          const valid = await sendFcm(this.env, registrationToken, payload);
-          if (!valid) recipient.fcmTokens = (recipient.fcmTokens || []).filter((value) => value !== registrationToken);
-        })));
+          try {
+            const valid = await sendFcm(this.env, registrationToken, payload);
+            if (!valid) {
+              recipient.fcmTokens = (recipient.fcmTokens || []).filter((value) => value !== registrationToken);
+              console.warn("[AstroTune FCM] Removed an invalid registration token.", { partyCode: p.code });
+            } else {
+              console.log("[AstroTune FCM] Chat reply notification accepted by FCM.", { partyCode: p.code });
+            }
+          } catch (cause) {
+            console.error("[AstroTune FCM] Chat reply notification send failed.", {
+              partyCode: p.code,
+              error: cause instanceof Error ? cause.message : String(cause),
+            });
+          }
+        }));
+      console.log("[AstroTune FCM] Chat reply notification fanout.", { partyCode: p.code, targetCount: pushTargets.length });
+      await Promise.allSettled(pushTargets);
       await this.save(p);
       return json({ ok: true, timestamp });
     }
@@ -851,6 +878,10 @@ export class PartyRoom extends DurableObject<Env> {
       if (request.method === "POST") member.fcmTokens = [...new Set([...tokens, registrationToken])].slice(-5);
       else member.fcmTokens = tokens.filter((value) => value !== registrationToken);
       await this.save(p);
+      console.log("[AstroTune FCM] Registration updated.", {
+        partyCode: p.code,
+        registeredTokenCount: member.fcmTokens?.length || 0,
+      });
       return json({ ok: true });
     }
     if (url.pathname === "/snapshot" && request.method === "GET") {
