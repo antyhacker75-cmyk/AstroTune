@@ -42,6 +42,8 @@ data class PartyMember(
     val displayName: String = "",
     val avatarUrl: String? = null,
     val isHost: Boolean = false,
+    /** Server-computed permission to change shared playback. */
+    val canControlMusic: Boolean = true,
     /** Whether they are currently holding a socket — not whether they are still in. */
     val connected: Boolean = false,
     val joinedAtMs: Long = 0,
