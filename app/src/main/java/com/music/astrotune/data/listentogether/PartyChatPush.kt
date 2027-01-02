@@ -8,7 +8,12 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
+import androidx.core.graphics.drawable.IconCompat
 import androidx.core.app.RemoteInput
+import coil3.ImageLoader
+import coil3.request.ImageRequest
+import coil3.toBitmap
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.music.astrotune.MainActivity
@@ -44,8 +49,9 @@ class PartyChatMessagingService : FirebaseMessagingService() {
         if (type != "party_chat") return
         val sender = data["sender"].orEmpty().ifBlank { "Party member" }
         val text = data["text"].orEmpty().ifBlank { "Sent a message" }
+        val avatarUrl = data["avatarUrl"].orEmpty()
         if (code.isBlank()) return
-        PartyChatPush.show(this, code, sender, text)
+        PartyChatPush.show(this, code, sender, text, avatarUrl)
     }
 }
 
@@ -93,66 +99,99 @@ object PartyChatPush {
         manager.notify((code + title + text + System.currentTimeMillis()).hashCode(), notification)
     }
 
-    internal fun show(context: Context, code: String, sender: String, text: String) {
-        val manager = context.getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Party chat", NotificationManager.IMPORTANCE_HIGH)
+    internal fun show(context: Context, code: String, sender: String, text: String, avatarUrl: String?) {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= 26) {
+                manager.createNotificationChannel(
+                    NotificationChannel(CHANNEL_ID, "Party chat", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra("party_code", code)
+            }
+            val openPending = PendingIntent.getActivity(
+                context, code.hashCode(), openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val replyIntent = Intent(context, PartyChatReplyReceiver::class.java).apply {
+                action = ACTION_REPLY
+                putExtra("party_code", code)
+            }
+            val replyPending = PendingIntent.getBroadcast(
+                context, code.hashCode(), replyIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            val remoteInput = RemoteInput.Builder(KEY_REPLY).setLabel("Reply to party…").build()
+            val replyAction = NotificationCompat.Action.Builder(
+                android.R.drawable.ic_menu_send, "Reply", replyPending
+            ).addRemoteInput(remoteInput).setAllowGeneratedReplies(true).build()
+
+            // Persist each sender's avatar with their message for the expanded conversation.
+            val historyKey = "history_$code"
+            val history = synchronized(this@PartyChatPush) {
+                val prefs = context.getSharedPreferences("party_chat_notifications", Context.MODE_PRIVATE)
+                val stored = runCatching { JSONArray(prefs.getString(historyKey, "[]")) }
+                    .getOrDefault(JSONArray())
+                stored.put(
+                    JSONObject()
+                        .put("sender", sender)
+                        .put("text", text)
+                        .put("avatarUrl", avatarUrl.orEmpty())
+                        .put("timestamp", System.currentTimeMillis())
+                )
+                while (stored.length() > 5) stored.remove(0)
+                prefs.edit().putString(historyKey, stored.toString()).apply()
+                stored
+            }
+
+            val style = NotificationCompat.MessagingStyle(
+                Person.Builder().setName("You").build()
+            ).setConversationTitle("Party chat · $code")
+                .setGroupConversation(false)
+
+            for (index in 0 until history.length()) {
+                val item = history.optJSONObject(index) ?: continue
+                val lineSender = item.optString("sender", "Party member")
+                val lineText = item.optString("text", "")
+                val lineTimestamp = item.optLong("timestamp", System.currentTimeMillis())
+                val lineAvatarUrl = item.optString("avatarUrl").takeIf { it.isNotBlank() }
+                val personBuilder = Person.Builder().setName(lineSender)
+                if (lineAvatarUrl != null) {
+                    val bitmap = runCatching {
+                        val request = ImageRequest.Builder(context)
+                            .data(lineAvatarUrl)
+                            .size(96)
+                            .allowHardware(false)
+                            .build()
+                        ImageLoader(context).execute(request).drawable?.toBitmap()
+                    }.getOrNull()
+                    if (bitmap != null) personBuilder.setIcon(IconCompat.createWithBitmap(bitmap))
+                }
+                style.addMessage(
+                    NotificationCompat.MessagingStyle.Message(
+                        lineText,
+                        lineTimestamp,
+                        personBuilder.build(),
+                    )
+                )
+            }
+
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification_logo)
+                .setContentTitle("Party chat · $code")
+                .setContentText("$sender: $text")
+                .setStyle(style)
+                .setNumber(history.length())
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .addAction(replyAction)
+                .build()
+            manager.notify(code.hashCode(), notification)
         }
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra("party_code", code)
-        }
-        val openPending = PendingIntent.getActivity(
-            context, code.hashCode(), openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val replyIntent = Intent(context, PartyChatReplyReceiver::class.java).apply {
-            action = ACTION_REPLY
-            putExtra("party_code", code)
-        }
-        val replyPending = PendingIntent.getBroadcast(
-            context, code.hashCode(), replyIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        )
-        val remoteInput = RemoteInput.Builder(KEY_REPLY).setLabel("Reply to party…").build()
-        val replyAction = NotificationCompat.Action.Builder(
-            android.R.drawable.ic_menu_send, "Reply", replyPending
-        ).addRemoteInput(remoteInput).setAllowGeneratedReplies(true).build()
-        // Keep the latest five messages for this party so updating the same
-        // notification does not erase the earlier chat lines.
-        val historyKey = "history_$code"
-        val history = synchronized(this) {
-            val prefs = context.getSharedPreferences("party_chat_notifications", Context.MODE_PRIVATE)
-            val stored = runCatching { JSONArray(prefs.getString(historyKey, "[]")) }.getOrDefault(JSONArray())
-            stored.put(JSONObject().put("sender", sender).put("text", text))
-            while (stored.length() > 5) stored.remove(0)
-            prefs.edit().putString(historyKey, stored.toString()).apply()
-            stored
-        }
-        val inboxStyle = NotificationCompat.InboxStyle()
-            .setBigContentTitle("Party chat · $code")
-            .setSummaryText("Recent messages")
-        for (index in 0 until history.length()) {
-            val item = history.optJSONObject(index) ?: continue
-            val lineSender = item.optString("sender", "Party member")
-            val lineText = item.optString("text", "")
-            inboxStyle.addLine("$lineSender: $lineText")
-        }
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification_logo)
-            .setContentTitle("Party chat · $code")
-            .setContentText("$sender: $text")
-            .setStyle(inboxStyle)
-            .setNumber(history.length())
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(openPending)
-            .addAction(replyAction)
-            .build()
-        manager.notify(code.hashCode(), notification)
     }
 }
 
