@@ -643,7 +643,8 @@ private fun RichPresencePreview(
         if (button2Visible) {
             Spacer(Modifier.height(8.dp))
             val partyCode = com.music.astrotune.data.listentogether.ListenTogether.state.value.code
-            val isPartyActive = partyCode != null
+            val partyInviteUrl = partyCode?.let(com.music.astrotune.data.listentogether.ListenTogether::inviteLink)
+            val isPartyActive = partyInviteUrl != null
             PresenceButton(
                 label = if (isPartyActive) "Join Party" else resolved(button2Text, DiscordRPC.DEFAULT_BUTTON_2),
                 enabled = true,
@@ -651,7 +652,7 @@ private fun RichPresencePreview(
                     context.startActivity(
                         Intent(
                             Intent.ACTION_VIEW,
-                            (if (isPartyActive) "https://bitchord-b96t.onrender.com/invite/$partyCode" else DiscordRPC.PROJECT_URL).toUri(),
+                            (partyInviteUrl ?: DiscordRPC.PROJECT_URL).toUri(),
                         ),
                     )
                 },

@@ -2,6 +2,7 @@ package com.music.astrotune.data.discord
 
 import android.content.Context
 import com.music.astrotune.R
+import com.music.astrotune.data.listentogether.JamInviteLink
 import com.music.astrotune.data.model.Song
 import com.music.astrotune.data.model.artworkAt
 import com.music.astrotune.data.model.youTubeThumbnailFallback
@@ -69,6 +70,7 @@ class DiscordRPC(
         activityType: String = "listening",
         activityName: String = "",
         audioQuality: String? = null,
+        partyInviteUrl: String? = null,
     ) = runCatching {
         val currentTime = System.currentTimeMillis()
 
@@ -90,8 +92,12 @@ class DiscordRPC(
             buttonsList.add(resolvedText to watchUrl(song))
         }
         if (button2Visible) {
-            val resolvedText = buttonLabel(button2Text, DEFAULT_BUTTON_2, song)
-            buttonsList.add(resolvedText to (if (resolvedText.startsWith("http")) resolvedText else PROJECT_URL))
+            if (!partyInviteUrl.isNullOrBlank()) {
+                buttonsList.add("Join Party" to partyInviteUrl)
+            } else {
+                val resolvedText = buttonLabel(button2Text, DEFAULT_BUTTON_2, song)
+                buttonsList.add(resolvedText to (if (resolvedText.startsWith("http")) resolvedText else PROJECT_URL))
+            }
         }
 
         val type = when (activityType) {
@@ -148,7 +154,7 @@ class DiscordRPC(
         context.getString(R.string.app_name).removeSuffix(" Dev")
 
     companion object {
-        const val PROJECT_URL = "https://github.com/kushagrasinghx/BitChord"
+        const val PROJECT_URL = JamInviteLink.ORIGIN
 
         const val DEFAULT_BUTTON_1 = "Listen on YouTube Music"
         const val DEFAULT_BUTTON_2 = "Visit AstroTune"
@@ -169,7 +175,7 @@ class DiscordRPC(
                 .replace("{artist_name}", song.artist)
                 .replace("{album_name}", song.albumName ?: "")
                 .replace("{song_url}", watchUrl(song))
-                .replace("{invite_url}", "https://bitchord-b96t.onrender.com")
+                .replace("{invite_url}", JamInviteLink.ORIGIN)
         }
 
         /** Discord drops a whole activity whose button label isn't 1 to 32 characters. */
