@@ -68,6 +68,24 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
     @kotlin.OptIn(ExperimentalComposeUiApi::class)
     override fun onCreate() {
         super.onCreate()
+        // Firebase Messaging uses explicit options so the public app config
+        // need not be committed as google-services.json to this repository.
+        val firebaseAppId = if (BuildConfig.APPLICATION_ID == "com.dev.astrotune") {
+            "1:319569043793:android:dc9cf41cd91e4127103370"
+        } else {
+            "1:319569043793:android:362c662a7b76ada6103370"
+        }
+        if (com.google.firebase.FirebaseApp.getApps(this).isEmpty()) {
+            com.google.firebase.FirebaseApp.initializeApp(
+                this,
+                com.google.firebase.FirebaseOptions.Builder()
+                    .setApplicationId(firebaseAppId)
+                    .setApiKey("AIzaSyAF9LJFc6G2wN-NVTEZAaD0Jg5Vk9ia6Hc")
+                    .setProjectId("astro-tune-255f8")
+                    .setGcmSenderId("319569043793")
+                    .build(),
+            )
+        }
         // The player is drawn by the shared UI module; this is what it reads
         // underneath — settings, the Canvas decoder, outputs, the party.
         AndroidStreamHooks.installEarly()
